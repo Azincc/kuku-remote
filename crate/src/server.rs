@@ -25775,6 +25775,7 @@ mod tests {
             inputs: Mutex<Vec<KrpInputPacket>>,
             combos: Mutex<Vec<String>>,
             clipboard: Mutex<String>,
+            clipboard_reads: std::sync::atomic::AtomicUsize,
             cursor: Mutex<CursorShapeSync>,
         }
         impl RemoteHostBackend for ControlMockBackend {
@@ -25822,7 +25823,10 @@ mod tests {
                 Ok((None, "ok".into()))
             }
             fn get_clipboard(&self, _t: &str) -> Result<String, String> {
-                Ok(self.clipboard.lock().unwrap().clone())
+                let val = self.clipboard.lock().unwrap().clone();
+                self.clipboard_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(val)
             }
             fn set_clipboard(&self, _t: &str, text: &str) -> Result<(), String> {
                 *self.clipboard.lock().unwrap() = text.to_owned();
@@ -25854,6 +25858,7 @@ mod tests {
             inputs: Mutex::new(Vec::new()),
             combos: Mutex::new(Vec::new()),
             clipboard: Mutex::new("initial".into()),
+            clipboard_reads: std::sync::atomic::AtomicUsize::new(0),
             cursor: Mutex::new(CursorShapeSync {
                 shape: CursorShapeKind::Pointer,
                 visible: true,
@@ -25906,11 +25911,26 @@ mod tests {
         }
         assert!(cursor_synced, "cursor shape sync and all 4 binary input packets must arrive");
 
-        // Enable auto-clipboard push and mutate remote host clipboard
+        // Enable auto-clipboard push, wait for the async `spawn_blocking` baseline seed to sample
+        // `"initial"`, and then mutate remote host clipboard soloaded 2-vCPU CI runners never race.
+        let reads_before = backend
+            .clipboard_reads
+            .load(std::sync::atomic::Ordering::SeqCst);
         cli.set_auto_clipboard(true).await.unwrap();
+        for _ in 0..80 {
+            if backend
+                .clipboard_reads
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > reads_before
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
         *backend.clipboard.lock().unwrap() = "AutoPushed-From-Host".into();
         let mut pushed_clip = None;
-        for _ in 0..25 {
+        for _ in 0..40 {
             if let Some((_, txt)) = cli.pushed_clipboard_since(0) {
                 pushed_clip = Some(txt);
                 break;

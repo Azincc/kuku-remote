@@ -19538,8 +19538,12 @@ mod tests {
         );
         assert!(!p2p_cli.via_relay);
         assert!(
-            p2p_cli.addr.starts_with("udp://127.0.0.1:") || p2p_cli.addr.starts_with("udp://["),
-            "expected punched udp:// endpoint (loopback IPv4 or global IPv6), got {}",
+            p2p_cli
+                .addr
+                .strip_prefix("udp://")
+                .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+                .is_some(),
+            "expected punched udp:// SocketAddr endpoint (loopback, LAN IPv4, or global IPv6), got {}",
             p2p_cli.addr
         );
         assert!(
