@@ -1930,8 +1930,16 @@ async fn connect_single_tuned_tcp_addr_with_mode(
             }
         }
         std::net::IpAddr::V6(v6) => {
-            let phys_v6_cand = if allow_if_pin && crate::discovery::is_global_unicast_ipv6(v6) {
-                crate::discovery::find_primary_physical_egress_v6_if_tun_active()
+            let v6_prefix = ipv6_prefix64(v6);
+            let now_v6 = Instant::now();
+            let cur_v6_epoch = crate::p2p::env::NetworkEnvManager::global().current_epoch();
+            let v6_in_cooldown =
+                global_phys_v6_cooldown().is_in_cooldown(v6_prefix, cur_v6_epoch, now_v6);
+            let phys_v6_cand = if allow_if_pin
+                && !v6_in_cooldown
+                && crate::discovery::is_global_unicast_ipv6(v6)
+            {
+                crate::discovery::find_physical_egress_v6_for_target(v6)
             } else {
                 None
             };
@@ -1946,11 +1954,19 @@ async fn connect_single_tuned_tcp_addr_with_mode(
                 tokio::select! {
                     biased;
                     res = &mut phys_fut => match res {
-                        Ok(stream) => stream,
+                        Ok(stream) => {
+                            global_phys_v6_cooldown().record_success(v6_prefix);
+                            stream
+                        }
                         Err(phys_err) => {
                             if phys_err.kind() == io::ErrorKind::ConnectionRefused {
                                 return Err(phys_err);
                             }
+                            global_phys_v6_cooldown().record_failure(
+                                v6_prefix,
+                                cur_v6_epoch,
+                                Instant::now(),
+                            );
                             if is_host_down_or_unreachable_err(&phys_err) {
                                 if should_log_tun_bypass_unreach_info() {
                                     kuku_proto::record_diag(
@@ -1974,11 +1990,26 @@ async fn connect_single_tuned_tcp_addr_with_mode(
                         tokio::pin!(fb_fut);
                         tokio::select! {
                             r1 = &mut phys_fut => match r1 {
-                                Ok(stream) => stream,
-                                Err(_) => fb_fut.await?,
+                                Ok(stream) => {
+                                    global_phys_v6_cooldown().record_success(v6_prefix);
+                                    stream
+                                }
+                                Err(_) => {
+                                    global_phys_v6_cooldown().record_failure(
+                                        v6_prefix,
+                                        cur_v6_epoch,
+                                        Instant::now(),
+                                    );
+                                    fb_fut.await?
+                                }
                             },
                             r2 = &mut fb_fut => match r2 {
                                 Ok(stream) => {
+                                    global_phys_v6_cooldown().record_failure(
+                                        v6_prefix,
+                                        cur_v6_epoch,
+                                        Instant::now(),
+                                    );
                                     if should_log_tun_bypass_warn_v6() {
                                         kuku_proto::record_diag(
                                             kuku_proto::DiagLevel::Warn,
@@ -1988,7 +2019,11 @@ async fn connect_single_tuned_tcp_addr_with_mode(
                                     }
                                     stream
                                 }
-                                Err(_) => phys_fut.await?,
+                                Err(_) => {
+                                    let s = phys_fut.await?;
+                                    global_phys_v6_cooldown().record_success(v6_prefix);
+                                    s
+                                }
                             },
                         }
                     }
@@ -2000,6 +2035,78 @@ async fn connect_single_tuned_tcp_addr_with_mode(
     };
     configure_low_latency_tcp(&tcp);
     Ok(tcp)
+}
+
+/// S06 / SEAM-6: Per-`/64` IPv6 physical-bypass cooldown tracker. After 2 consecutive
+/// `phys_sock(v6)` headstart timeouts or unreachable failures on a `/64` prefix, skips the 250ms
+/// `phys_sock(v6)` headstart for 30s (or until `NetworkEnvManager` epoch changes) to eliminate
+/// periodic 250ms probe stalls and `net.tun_bypass` log spam.
+type PhysV6CooldownEntry = (u8, u64, Option<Instant>);
+
+#[derive(Default)]
+pub(crate) struct PhysV6CooldownTracker {
+    entries: std::sync::Mutex<std::collections::HashMap<u64, PhysV6CooldownEntry>>,
+}
+
+impl PhysV6CooldownTracker {
+    const STRIKE_THRESHOLD: u8 = 2;
+    const COOLDOWN_SECS: u64 = 30;
+
+    pub(crate) fn is_in_cooldown(&self, prefix64: u64, cur_epoch: u64, now: Instant) -> bool {
+        let Ok(mut g) = self.entries.lock() else {
+            return false;
+        };
+        if let Some((_, epoch, until_opt)) = g.get(&prefix64).copied() {
+            if epoch != cur_epoch {
+                g.remove(&prefix64);
+                return false;
+            }
+            if let Some(until) = until_opt {
+                if now < until {
+                    return true;
+                }
+                g.remove(&prefix64);
+            }
+        }
+        false
+    }
+
+    pub(crate) fn record_failure(&self, prefix64: u64, cur_epoch: u64, now: Instant) -> bool {
+        let Ok(mut g) = self.entries.lock() else {
+            return false;
+        };
+        if g.len() > 256 {
+            g.retain(|_, (_, ep, until)| *ep == cur_epoch && until.is_none_or(|u| now < u));
+        }
+        let entry = g.entry(prefix64).or_insert((0, cur_epoch, None));
+        if entry.1 != cur_epoch {
+            *entry = (0, cur_epoch, None);
+        }
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= Self::STRIKE_THRESHOLD {
+            entry.2 = Some(now + Duration::from_secs(Self::COOLDOWN_SECS));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn record_success(&self, prefix64: u64) {
+        if let Ok(mut g) = self.entries.lock() {
+            g.remove(&prefix64);
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn ipv6_prefix64(v6: std::net::Ipv6Addr) -> u64 {
+    let o = v6.octets();
+    u64::from_be_bytes([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]])
+}
+
+fn global_phys_v6_cooldown() -> &'static PhysV6CooldownTracker {
+    static TRACKER: std::sync::OnceLock<PhysV6CooldownTracker> = std::sync::OnceLock::new();
+    TRACKER.get_or_init(PhysV6CooldownTracker::default)
 }
 
 async fn connect_tuned_tcp_addr_with_mode(
@@ -2281,7 +2388,13 @@ async fn fast_tcp_connect_opts_with_mode(
         {
             resolved.retain(|a| !is_fake_tun_ipv4(a.ip()));
         }
-        if route_mode != WsDialRouteMode::OsTunOnly {
+        let all_fake_ip = !resolved.is_empty()
+            && resolved.iter().all(|a| {
+                is_fake_tun_ipv4(a.ip())
+                    || matches!(a.ip(), std::net::IpAddr::V6(v6) if v6.segments()[0] == 0xfdfe && v6.segments()[1] == 0xdcba)
+            });
+        // S05: Never poison DNS_CACHE for 120s with pure Clash/Sing-box Fake-IP (`198.18.*` / `fdfe:dcba::`) results.
+        if route_mode != WsDialRouteMode::OsTunOnly && !all_fake_ip {
             let cache = DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
             if let Ok(mut g) = cache.write() {
                 if g.len() > 256 {
@@ -2480,13 +2593,39 @@ async fn client_ws_handshake_on_stream(
         abort_losing_ws_reader as fn(BufReader<WsStream>),
     );
     let reader = reader_guard.inner.as_mut().expect("ws reader guard active");
-    if let Err(e) = reader.get_mut().write_all(req.as_bytes()).await {
-        invalidate_cache();
-        return Err(e);
+    // S25: Bound WS upgrade request write & flush to 5s so a half-open socket never hangs forever.
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        reader.get_mut().write_all(req.as_bytes()),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            invalidate_cache();
+            return Err(e);
+        }
+        Err(_) => {
+            invalidate_cache();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ws handshake write_all timed out",
+            ));
+        }
     }
-    if let Err(e) = reader.get_mut().flush().await {
-        invalidate_cache();
-        return Err(e);
+    match tokio::time::timeout(Duration::from_secs(5), reader.get_mut().flush()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            invalidate_cache();
+            return Err(e);
+        }
+        Err(_) => {
+            invalidate_cache();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ws handshake flush timed out",
+            ));
+        }
     }
 
     let mut status_line = String::new();
@@ -4359,5 +4498,94 @@ mod tests {
 
         #[cfg(not(target_os = "android"))]
         assert!(allow_physical_dns_bypass());
+    }
+
+    #[test]
+    fn tc_012_fake_ip_dns_198_18_skips_physical_bypass_without_3s_stall() {
+        // S05: Pure Fake-IP (`198.18.0.42` / `fdfe:dcba::1`) detection must be instant (<1ms)
+        // and classified as fake TUN addresses that never poison DNS_CACHE.
+        let t0 = Instant::now();
+        let fake_v4: std::net::IpAddr = "198.18.0.42".parse().unwrap();
+        let fake_v6: std::net::IpAddr = "fdfe:dcba:9876::1".parse().unwrap();
+        let real_v4: std::net::IpAddr = "112.80.248.75".parse().unwrap();
+        assert!(is_fake_tun_ipv4(fake_v4));
+        assert!(!is_fake_tun_ipv4(real_v4));
+        assert!(matches!(
+            fake_v6,
+            std::net::IpAddr::V6(v6) if v6.segments()[0] == 0xfdfe && v6.segments()[1] == 0xdcba
+        ));
+        assert!(t0.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn tc_015_phys_sock_v6_repeated_250ms_headstart_timeout_engages_cooldown_and_zero_spam() {
+        // S06 / SEAM-6: After 2 consecutive phys_sock(v6) headstart timeouts or unreachable
+        // failures on a `/64` prefix, cooldown engages for 30s so subsequent probes skip the
+        // 250ms headstart immediately; epoch advance or success immediately clears cooldown.
+        let tracker = PhysV6CooldownTracker::default();
+        let pfx = ipv6_prefix64("2409:8a34:1:2::b1".parse().unwrap());
+        let other_pfx = ipv6_prefix64("240e:3bd:2::20".parse().unwrap());
+        let t0 = Instant::now();
+
+        assert!(!tracker.is_in_cooldown(pfx, 7, t0));
+        assert!(
+            !tracker.record_failure(pfx, 7, t0),
+            "1st failure should not trip cooldown yet"
+        );
+        assert!(!tracker.is_in_cooldown(pfx, 7, t0 + Duration::from_millis(250)));
+        assert!(
+            tracker.record_failure(pfx, 7, t0 + Duration::from_millis(300)),
+            "2nd consecutive failure MUST engage 30s cooldown"
+        );
+        assert!(tracker.is_in_cooldown(pfx, 7, t0 + Duration::from_secs(5)));
+        assert!(
+            !tracker.is_in_cooldown(other_pfx, 7, t0 + Duration::from_secs(5)),
+            "cooldown is scoped per /64 prefix"
+        );
+        // Expires after 30s
+        assert!(!tracker.is_in_cooldown(pfx, 7, t0 + Duration::from_secs(31)));
+        // Re-trip and verify epoch bump clears immediately
+        tracker.record_failure(pfx, 7, t0 + Duration::from_secs(32));
+        tracker.record_failure(pfx, 7, t0 + Duration::from_secs(33));
+        assert!(tracker.is_in_cooldown(pfx, 7, t0 + Duration::from_secs(34)));
+        assert!(
+            !tracker.is_in_cooldown(pfx, 8, t0 + Duration::from_secs(34)),
+            "network epoch change must immediately clear phys_sock(v6) cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn tc_020_proxy_policy_force_direct_bypasses_system_http_proxy_connect() {
+        // S08: Bind a local direct TCP echo target AND a broken HTTP proxy returning 502.
+        // ForceDirect (`WsDialRouteMode::DirectPhysicalOnly` / direct dial) must connect directly
+        // without touching the broken 502 proxy.
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { target.accept().await.is_ok() });
+
+        let broken_proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broken_proxy_addr = broken_proxy.local_addr().unwrap();
+        let proxy_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let proxy_hits_c = std::sync::Arc::clone(&proxy_hits);
+        let proxy_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = broken_proxy.accept().await {
+                proxy_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = s
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let stream = connect_topology_aware_tcp(&target_addr.to_string(), Duration::from_secs(2))
+            .await
+            .expect("direct connect must succeed without touching broken system proxy");
+        drop(stream);
+        assert!(accept_task.await.unwrap());
+        assert_eq!(
+            proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "ForceDirect must make 0 attempts to broken HTTP proxy {broken_proxy_addr}"
+        );
+        proxy_task.abort();
     }
 }

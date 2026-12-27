@@ -2914,6 +2914,7 @@ pub struct KrpRemoteClient {
     first_unanswered_req_ms: AtomicU64,
     last_keyframe_req_ms: AtomicU64,
     udp_video_demoted_until_ms: AtomicU64,
+    udp_demote_breaker_epoch: AtomicU64,
     udp_demote_round: AtomicU32,
     udp_drought_grace_until_ms: AtomicU64,
     udp_loss_events_count: AtomicU64,
@@ -4179,10 +4180,17 @@ impl KrpRemoteClient {
         };
         let (mut e2ee_tx, mut e2ee_rx, e2ee_tid, tid_val) = {
             let (hs, init_frame) = crate::e2ee::E2eeClientHandshake::start()?;
-            write_ws_frame(&mut writer, 0x2, &init_frame, true)
-                .await
-                .map_err(|e| format!("E2EE handshake init send error: {e}"))?;
+            // S04: Bound E2EE handshake write with 5s timeout so a half-open TCP socket never hangs.
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                write_ws_frame(&mut writer, 0x2, &init_frame, true),
+            )
+            .await
+            .map_err(|_| "E2EE handshake init send timeout".to_owned())?
+            .map_err(|e| format!("E2EE handshake init send error: {e}"))?;
             let mut saw_any_peer_frame = false;
+            let mut resent_init = false;
+            let resend_at = tokio::time::Instant::now() + Duration::from_millis(1500);
             let wait_res = tokio::time::timeout(e2ee_wait, async {
                 loop {
                     while let Some(frame) =
@@ -4211,7 +4219,24 @@ impl KrpRemoteClient {
                             }
                         }
                     }
-                    let n = reader.read(&mut chunk).await.map_err(|e| e.to_string())?;
+                    // S04: If no peer frame arrived by t=1.5s (e.g. relay room pairing race where
+                    // controller entered before host), idempotently resend `[0x7E, 0x01]` once.
+                    let n = if !resent_init && !saw_any_peer_frame {
+                        tokio::select! {
+                            res = reader.read(&mut chunk) => res.map_err(|e| e.to_string())?,
+                            _ = tokio::time::sleep_until(resend_at) => {
+                                resent_init = true;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    write_ws_frame(&mut writer, 0x2, &init_frame, true),
+                                )
+                                .await;
+                                continue;
+                            }
+                        }
+                    } else {
+                        reader.read(&mut chunk).await.map_err(|e| e.to_string())?
+                    };
                     if n == 0 {
                         return Err("connection closed during E2EE handshake".into());
                     }
@@ -4769,6 +4794,8 @@ impl KrpRemoteClient {
             let mut last_pointer_state = None;
             let mut weak_head_buf = [0u8; crate::e2ee::WEAK_SPLIT_HEAD_BUF_LEN];
             let mut sealed_scratch = Vec::with_capacity(4096);
+            let mut last_ping_tick_ms = 0u64;
+            let mut wake_probe_grace_until_ms = 0u64;
             loop {
                 while let Ok(ready_hi) = high_rx.try_recv() {
                     enqueue_client_item(&mut frame_sched, ready_hi);
@@ -4812,32 +4839,60 @@ impl KrpRemoteClient {
                         _ = ping_interval.tick() => {
                             let elapsed_ms = session_started_at.elapsed().as_millis() as u64;
                             let seen_ms = last_rx_w.load(Ordering::Relaxed);
-                            if elapsed_ms.saturating_sub(seen_ms) >= HEARTBEAT_TIMEOUT_MS {
-                                break;
-                            }
                             let ctrl_seen_ms = last_pong_or_ctrl_w.load(Ordering::Relaxed);
-                            if first_ping_sent_ms > 0
-                                && elapsed_ms >= ACTIVE_PING_PONG_TIMEOUT_MS
-                                && elapsed_ms.saturating_sub(ctrl_seen_ms)
-                                    >= ACTIVE_PING_PONG_TIMEOUT_MS
-                            {
-                                kuku_proto::record_diag(
-                                    kuku_proto::DiagLevel::Warn,
-                                    "net.ws",
-                                    &format!(
-                                        "active ping/pong liveness timeout (elapsed_ms={elapsed_ms}, last_ctrl_ms={ctrl_seen_ms}, last_rx_ms={seen_ms}); disconnecting"
-                                    ),
-                                );
-                                break;
+                            // S15: On mobile background suspend/resume (>9.5s jump between ticks),
+                            // do NOT immediately tear down a still-alive socket on the very first
+                            // wakeup tick! Send a wake-probe Ping and grant a 2s grace window.
+                            let tick_gap_ms = elapsed_ms.saturating_sub(last_ping_tick_ms);
+                            last_ping_tick_ms = elapsed_ms;
+                            if tick_gap_ms >= 5_000 && wake_probe_grace_until_ms == 0 {
+                                wake_probe_grace_until_ms = elapsed_ms.saturating_add(2_000);
+                                let ping_ts = encode_ws_ping_timestamp_ms(elapsed_ms);
+                                if write_ws_frame(&mut writer, 0x9, &ping_ts, true).await.is_err() {
+                                    break;
+                                }
+                                if first_ping_sent_ms == 0 {
+                                    first_ping_sent_ms = elapsed_ms.max(1);
+                                }
+                                None
+                            } else {
+                                if wake_probe_grace_until_ms > 0
+                                    && ctrl_seen_ms
+                                        >= wake_probe_grace_until_ms.saturating_sub(2_000)
+                                {
+                                    wake_probe_grace_until_ms = 0;
+                                }
+                                let in_wake_grace = wake_probe_grace_until_ms > 0
+                                    && elapsed_ms < wake_probe_grace_until_ms;
+                                if !in_wake_grace
+                                    && elapsed_ms.saturating_sub(seen_ms) >= HEARTBEAT_TIMEOUT_MS
+                                {
+                                    break;
+                                }
+                                if !in_wake_grace
+                                    && first_ping_sent_ms > 0
+                                    && elapsed_ms >= ACTIVE_PING_PONG_TIMEOUT_MS
+                                    && elapsed_ms.saturating_sub(ctrl_seen_ms)
+                                        >= ACTIVE_PING_PONG_TIMEOUT_MS
+                                {
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Warn,
+                                        "net.ws",
+                                        &format!(
+                                            "active ping/pong liveness timeout (elapsed_ms={elapsed_ms}, last_ctrl_ms={ctrl_seen_ms}, last_rx_ms={seen_ms}); disconnecting"
+                                        ),
+                                    );
+                                    break;
+                                }
+                                let ping_ts = encode_ws_ping_timestamp_ms(elapsed_ms);
+                                if write_ws_frame(&mut writer, 0x9, &ping_ts, true).await.is_err() {
+                                    break;
+                                }
+                                if first_ping_sent_ms == 0 {
+                                    first_ping_sent_ms = elapsed_ms.max(1);
+                                }
+                                None
                             }
-                            let ping_ts = encode_ws_ping_timestamp_ms(elapsed_ms);
-                            if write_ws_frame(&mut writer, 0x9, &ping_ts, true).await.is_err() {
-                                break;
-                            }
-                            if first_ping_sent_ms == 0 {
-                                first_ping_sent_ms = elapsed_ms.max(1);
-                            }
-                            None
                         }
                     }
                 };
@@ -5248,6 +5303,9 @@ impl KrpRemoteClient {
             first_unanswered_req_ms: AtomicU64::new(0),
             last_keyframe_req_ms: AtomicU64::new(0),
             udp_video_demoted_until_ms: AtomicU64::new(0),
+            udp_demote_breaker_epoch: AtomicU64::new(
+                crate::p2p::env::NetworkEnvManager::global().current_epoch(),
+            ),
             udp_demote_round: AtomicU32::new(0),
             udp_drought_grace_until_ms: AtomicU64::new(0),
             udp_loss_events_count: AtomicU64::new(0),
@@ -5480,24 +5538,37 @@ impl KrpRemoteClient {
                                     sub_track.udp_video_stall_ticks = 0;
                                     preconfirm_demoted = true;
                                     preconfirm_no_idr_ticks = 0;
+                                    let is_pre_frame0_cold =
+                                        tcp_frames_rx == 0 && last_frag_ms == 0;
                                     let cur_ep =
                                         crate::p2p::env::NetworkEnvManager::global().current_epoch();
-                                    let (breaker_tripped, sync_wire) = cli_bh
-                                        .udp_circuit_breaker
-                                        .record_demotion_and_encode_sync(
-                                            cur_ep,
-                                            0,
-                                            kuku_proto::UdpStateSyncFrame::REASON_SUSTAINED_LOSS_DEMOTE,
-                                        );
-                                    if !sync_wire.is_empty() {
-                                        let _ = cli_bh.high_tx.send(OutboundItem::Binary(sync_wire));
-                                    }
                                     let bh_via_relay = cli_bh.active_via_relay();
-                                    let (udp_demote_round, mut demoted_until) =
-                                        demote_track.on_demote(bh_via_relay, now_ms);
-                                    if breaker_tripped {
-                                        demoted_until = now_ms.saturating_add(3_600_000);
-                                    }
+                                    let (udp_demote_round, demoted_until) = if is_pre_frame0_cold {
+                                        // S19: Cold pre-first-frame capture startup must NEVER
+                                        // consume a UdpEpochCircuitBreaker strike or lock UDP for 1h.
+                                        (0u8, now_ms.saturating_add(15_000))
+                                    } else {
+                                        let (breaker_tripped, sync_wire) = cli_bh
+                                            .udp_circuit_breaker
+                                            .record_demotion_and_encode_sync(
+                                                cur_ep,
+                                                0,
+                                                kuku_proto::UdpStateSyncFrame::REASON_SUSTAINED_LOSS_DEMOTE,
+                                            );
+                                        if !sync_wire.is_empty() {
+                                            let _ =
+                                                cli_bh.high_tx.send(OutboundItem::Binary(sync_wire));
+                                        }
+                                        let (round, mut until) =
+                                            demote_track.on_demote(bh_via_relay, now_ms);
+                                        if breaker_tripped {
+                                            until = now_ms.saturating_add(300_000);
+                                        }
+                                        (round, until)
+                                    };
+                                    cli_bh
+                                        .udp_demote_breaker_epoch
+                                        .store(cur_ep, Ordering::Relaxed);
                                     cli_bh.udp_demote_round.store(
                                         u32::from(udp_demote_round),
                                         Ordering::Relaxed,
@@ -5512,7 +5583,17 @@ impl KrpRemoteClient {
                                         multi_lane_relay && bh_via_relay,
                                     );
                                     cli_bh.clear_all_stores_reasm_inflight();
-                                    cli_bh.send_reliable_udp_demotion_signal();
+                                    if is_pre_frame0_cold {
+                                        // Send a single explicit `VIDEO_ACK_FLAG_DEMOTE_UDP`
+                                        // (NO 4x45ms burst, NO loss hint) so modern hosts enter
+                                        // the strike-free 15s TCP Frame-0 branch immediately
+                                        // instead of waiting 2.0s for the unacked stall timer.
+                                        let _ = cli_bh.request_keyframe_with_flags(
+                                            kuku_proto::VIDEO_ACK_FLAG_DEMOTE_UDP,
+                                        );
+                                    } else {
+                                        cli_bh.send_reliable_udp_demotion_signal();
+                                    }
                                     let host_ver =
                                         cli_bh.host_app_version.as_deref().unwrap_or("unknown");
                                     let loss_cnt =
@@ -5701,8 +5782,7 @@ impl KrpRemoteClient {
                     if udp_used_physical_bind && !cli_probe.udp_active.load(Ordering::Relaxed) {
                         tokio::time::sleep(Duration::from_millis(220)).await;
                         let cur_ms = session_started_at.elapsed().as_millis().max(1) as u64;
-                        let demoted_until =
-                            cli_probe.udp_video_demoted_until_ms.load(Ordering::Relaxed);
+                        let demoted_until = cli_probe.effective_udp_demoted_until_ms();
                         if cli_probe.is_connected()
                             && !cli_probe.udp_active.load(Ordering::Relaxed)
                             && !should_skip_udp_rebind(demoted_until, cur_ms)
@@ -5806,8 +5886,7 @@ impl KrpRemoteClient {
                                 // (without rebinding) so post-cooldown Tailscale/NAT links re-confirm
                                 // `rx_confirmed = true` on the host instead of deadlocking on TCP.
                                 let now_ms = session_started_at.elapsed().as_millis().max(1) as u64;
-                                let demoted_until =
-                                    cli_probe.udp_video_demoted_until_ms.load(Ordering::Relaxed);
+                                let demoted_until = cli_probe.effective_udp_demoted_until_ms();
                                 let act_ms = cli_probe.udp_activated_at_ms.load(Ordering::Relaxed);
                                 let last_v_ms =
                                     cli_probe.last_udp_video_rx_ms.load(Ordering::Relaxed);
@@ -7368,7 +7447,10 @@ impl KrpRemoteClient {
                                                 .max(1)
                                                 as u64;
                                             let cooldown_ms =
-                                                if tripped { 3_600_000 } else { 30_000 };
+                                                if tripped { 300_000 } else { 30_000 };
+                                            client_reader
+                                                .udp_demote_breaker_epoch
+                                                .store(cur_ep, Ordering::Relaxed);
                                             client_reader.udp_video_demoted_until_ms.fetch_max(
                                                 now_ms.saturating_add(cooldown_ms),
                                                 Ordering::Relaxed,
@@ -8530,6 +8612,31 @@ impl KrpRemoteClient {
         if r > 0 { r } else { self.handshake_rtt_ms }
     }
 
+    /// S01: Returns age in ms since the last control-plane Pong/RPC response on this session.
+    pub fn last_pong_age_ms(&self) -> Option<u64> {
+        let last_ms = self.last_pong_or_ctrl_rx_ms.load(Ordering::Relaxed);
+        if last_ms == 0 {
+            return None;
+        }
+        let now_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
+        Some(now_ms.saturating_sub(last_ms))
+    }
+
+    /// S19: Reads `udp_video_demoted_until_ms` while auto-clearing any stale epoch lock when
+    /// `NetworkEnvManager::current_epoch()` has advanced (e.g. VPN toggled off or Wi-Fi switched).
+    pub(crate) fn effective_udp_demoted_until_ms(&self) -> u64 {
+        let cur_ep = crate::p2p::env::NetworkEnvManager::global().current_epoch();
+        let locked_ep = self.udp_demote_breaker_epoch.load(Ordering::Relaxed);
+        if locked_ep != 0 && locked_ep != cur_ep {
+            self.udp_demote_breaker_epoch
+                .store(cur_ep, Ordering::Relaxed);
+            self.udp_video_demoted_until_ms.store(0, Ordering::Relaxed);
+            self.udp_demote_round.store(0, Ordering::Relaxed);
+            return 0;
+        }
+        self.udp_video_demoted_until_ms.load(Ordering::Relaxed)
+    }
+
     /// Sends a lightweight WebSocket Ping and awaits a fresh steady-state Pong RTT sample
     /// (bounded by `max_wait`), falling back to `live_rtt_ms()` if the probe fails or times out.
     /// Avoids cold `handshake_rtt_ms` (E2EE/Hello/Welcome + NAT punch wakeup) causing false
@@ -9122,6 +9229,14 @@ impl KrpRemoteClient {
 
     fn send_reliable_udp_demotion_signal(self: &Arc<Self>) {
         if !self.is_connected() {
+            return;
+        }
+        // S19 / RISK-01: Modern hosts that support `OP_EXT_ENVELOPE` / `UdpStateSyncFrame`
+        // (signaled via `KRP_HELLO_FLAG_INBAND_PATH_MIGRATION`) already received the bilateral
+        // `UdpStateSyncFrame`; only send a single clean TCP keyframe request (NO 4x45ms
+        // `VIDEO_ACK_FLAG_DEMOTE_UDP` burst!). Legacy hosts still receive the 4-packet fallback.
+        if (self.peer_welcome_flags & kuku_proto::KRP_HELLO_FLAG_INBAND_PATH_MIGRATION) != 0 {
+            let _ = self.request_keyframe_with_flags(0);
             return;
         }
         let tcp_rx_at_demote = self.tcp_video_frames_rx.load(Ordering::Relaxed);

@@ -2515,19 +2515,99 @@ fn niri_logical_monitors() -> Vec<DesktopMonitorInfo> {
 }
 
 #[cfg(target_os = "linux")]
+static LAST_KNOWN_DRM_MONITORS: OnceLock<Mutex<Vec<DesktopMonitorInfo>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn record_last_known_drm_monitors(monitors: &[DesktopMonitorInfo]) {
+    if monitors.is_empty() {
+        return;
+    }
+    let lk = LAST_KNOWN_DRM_MONITORS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut g) = lk.lock() {
+        *g = monitors.to_vec();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn load_last_known_drm_monitors() -> Vec<DesktopMonitorInfo> {
+    LAST_KNOWN_DRM_MONITORS
+        .get()
+        .and_then(|lk| lk.lock().ok().map(|g| g.clone()))
+        .unwrap_or_default()
+}
+
+/// Builds the DPMS-off DRM fallback monitor list when live DRM/KMS and sysfs queries return
+/// empty (e.g., NVIDIA DPMS Off powering down CRTCs and clearing connector modes).
+///
+/// Active whenever running inside the root Linux pre-login service (`prelogin`) or when a
+/// user session with `prefer_drm` enabled has a reachable root helper (`prefer_drm && helper_ok`).
+/// Prefers the last known DRM monitor snapshot if available, otherwise synthesizes a
+/// 1920x1080 `display-0` placeholder so `resolve_desktop_monitor` never returns `None` and
+/// the capture loop can fire the escalated root `/dev/uinput` DPMS wake nudge.
+#[cfg(any(target_os = "linux", test))]
+fn resolve_drm_dpms_off_fallback_monitors(
+    prelogin: bool,
+    prefer_drm: bool,
+    helper_ok: bool,
+    last_known_drm: &[DesktopMonitorInfo],
+) -> Vec<DesktopMonitorInfo> {
+    if !(prelogin || (prefer_drm && helper_ok)) {
+        return Vec::new();
+    }
+    if !last_known_drm.is_empty() {
+        return last_known_drm.to_vec();
+    }
+    vec![DesktopMonitorInfo {
+        id: "display-0".into(),
+        name: "Display 1 · DRM (DPMS Off)".into(),
+        width: 1920,
+        height: 1080,
+        pixel_width: 0,
+        pixel_height: 0,
+        origin_x: 0,
+        origin_y: 0,
+        refresh_rate: 60,
+        is_primary: true,
+        is_virtual: false,
+        native_id: fnv1a_str_id("drm-dpms-off-0"),
+    }]
+}
+
+#[cfg(target_os = "linux")]
 fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
     let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
+    let prefer_drm = super::is_linux_prefer_drm_capture();
+    let helper_ok = !prelogin && crate::linux::helper_ipc::is_helper_connected_or_available();
     if prelogin {
         let drm = crate::linux::drm_capture::list_drm_monitors();
         if !drm.is_empty() {
+            record_last_known_drm_monitors(&drm);
             return drm;
+        }
+        // S17 / GH #60 & #61: Under Linux pre-login systemd service with DPMS Off,
+        // `list_drm_monitors()` returns empty; probe DRM sysfs BEFORE `!has_gui_session()`
+        // early-returns `[]` so the capture thread can start and wake the display!
+        let sysfs = probe_drm_sysfs_monitors_live();
+        if !sysfs.is_empty() {
+            record_last_known_drm_monitors(&sysfs);
+            return sysfs;
+        }
+        let fallback = resolve_drm_dpms_off_fallback_monitors(
+            true,
+            prefer_drm,
+            helper_ok,
+            &load_last_known_drm_monitors(),
+        );
+        if !fallback.is_empty() {
+            return fallback;
         }
     }
     if !prelogin
-        && super::is_linux_prefer_drm_capture()
+        && prefer_drm
         && let Some(resp) = crate::linux::helper_ipc::helper_list_drm_monitors()
         && !resp.monitors.is_empty()
     {
+        record_last_known_drm_monitors(&resp.monitors);
         return resp.monitors;
     }
     if !has_gui_session() {
@@ -2585,12 +2665,14 @@ fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
     }
     let drm_mons = probe_drm_sysfs_monitors_live();
     if !drm_mons.is_empty() {
+        record_last_known_drm_monitors(&drm_mons);
         return drm_mons;
     }
     if !prelogin
         && let Some(resp) = crate::linux::helper_ipc::helper_list_drm_monitors()
         && !resp.monitors.is_empty()
     {
+        record_last_known_drm_monitors(&resp.monitors);
         return resp.monitors;
     }
     if has_wayland_env() && command_exists("grim") {
@@ -2615,7 +2697,12 @@ fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
             }];
         }
     }
-    Vec::new()
+    resolve_drm_dpms_off_fallback_monitors(
+        prelogin,
+        prefer_drm,
+        helper_ok,
+        &load_last_known_drm_monitors(),
+    )
 }
 
 pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
@@ -12115,5 +12202,45 @@ VIRTUAL1 connected 1600x900+2560+0 (normal)
         assert_eq!(linux_wake_screen_shift_tap_ms(true, false), 80);
         assert_eq!(linux_wake_screen_shift_tap_ms(false, true), 80);
         assert_eq!(linux_wake_screen_shift_tap_ms(true, true), 80);
+    }
+
+    #[test]
+    fn drm_dpms_off_fallback_uses_last_known_or_placeholder_only_for_drm_modes() {
+        let saved = vec![DesktopMonitorInfo {
+            id: "display-0".into(),
+            name: "DP-1".into(),
+            width: 2560,
+            height: 1440,
+            pixel_width: 2560,
+            pixel_height: 1440,
+            origin_x: 0,
+            origin_y: 0,
+            refresh_rate: 144,
+            is_primary: true,
+            is_virtual: false,
+            native_id: 77,
+        }];
+
+        // Non-DRM unlocked user sessions (or prefer_drm without helper) do not synthesize fallback monitors.
+        assert!(resolve_drm_dpms_off_fallback_monitors(false, false, true, &saved).is_empty());
+        assert!(resolve_drm_dpms_off_fallback_monitors(false, true, false, &saved).is_empty());
+
+        // Pre-login and prefer_drm+helper restore last known DRM snapshot when available.
+        let from_prelogin = resolve_drm_dpms_off_fallback_monitors(true, false, false, &saved);
+        assert_eq!(from_prelogin.len(), 1);
+        assert_eq!(from_prelogin[0].width, 2560);
+        assert_eq!(from_prelogin[0].height, 1440);
+
+        let from_helper = resolve_drm_dpms_off_fallback_monitors(false, true, true, &saved);
+        assert_eq!(from_helper.len(), 1);
+        assert_eq!(from_helper[0].native_id, 77);
+
+        // When no prior DRM snapshot exists (e.g. cold boot with DPMS Off), synthesize 1920x1080 display-0.
+        let placeholder = resolve_drm_dpms_off_fallback_monitors(false, true, true, &[]);
+        assert_eq!(placeholder.len(), 1);
+        assert_eq!(placeholder[0].id, "display-0");
+        assert_eq!(placeholder[0].width, 1920);
+        assert_eq!(placeholder[0].height, 1080);
+        assert!(placeholder[0].is_primary);
     }
 }

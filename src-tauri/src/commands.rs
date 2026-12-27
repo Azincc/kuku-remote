@@ -1199,15 +1199,26 @@ async fn connect_private_cloud_peer_id_inner(
         auto_filled_from_bm = Some((bm_hid, saved_pin));
     }
 
-    let res = Box::pin(connect_private_cloud_peer_id_attempt(
+    let (_pending_connect_guard, mut cancel_rx) = register_pending_direct_connect(
         raw_trimmed,
-        is_host_id,
-        &clean_code,
-        &mut pin_opt,
-        &state,
-        &app,
-    ))
-    .await;
+        raw_trimmed,
+        is_host_id.then_some(raw_trimmed),
+        true,
+    );
+    let res = tokio::select! {
+        biased;
+        _ = wait_direct_connect_cancelled(&mut cancel_rx) => {
+            Err(DIRECT_CONNECT_CANCELLED_ERR.to_owned())
+        }
+        out = Box::pin(connect_private_cloud_peer_id_attempt(
+            raw_trimmed,
+            is_host_id,
+            &clean_code,
+            &mut pin_opt,
+            &state,
+            &app,
+        )) => out,
+    };
 
     if let Err(ref err) = res
         && err.to_ascii_lowercase().contains("invalid_pin_or_token")
@@ -1607,8 +1618,23 @@ async fn smart_connect_mesh_node_inner(
         .lock()
         .ok()
         .and_then(|m| m.get(&node.device_id).map(|c| Arc::as_ptr(c) as usize));
+    let (_pending_connect_guard, mut cancel_rx) = register_pending_direct_connect(
+        &node.device_id,
+        &node.device_id,
+        Some(&node.device_id),
+        !is_auto,
+    );
     let conn_lock = state.connect_lock_for(&node.device_id);
-    let _conn_guard = conn_lock.lock().await;
+    let _conn_guard = tokio::select! {
+        biased;
+        _ = wait_direct_connect_cancelled(&mut cancel_rx) => {
+            return Err(DIRECT_CONNECT_CANCELLED_ERR.to_owned());
+        }
+        guard = conn_lock.lock() => guard,
+    };
+    if *cancel_rx.borrow() {
+        return Err(DIRECT_CONNECT_CANCELLED_ERR.to_owned());
+    }
     if is_auto
         && let Some(reason) = state.active_kicked_host_reason(&node.device_id)
     {
@@ -1789,7 +1815,7 @@ async fn smart_connect_mesh_node_inner(
         );
     }
     if route_ov.is_none()
-        && is_direct_p2p_media_blackholed(&effective_node.device_id)
+        && is_direct_p2p_media_blackholed_for_smart_connect(&effective_node.device_id)
         && (is_signed_in || chosen_sh.is_some())
         && !state.is_lan_only_mode()
     {
@@ -2918,13 +2944,17 @@ async fn connect_remote_host_inner(
             for (addr_s, delay_ms) in tcp_probe_addrs {
                 let tx_c = tx_p.clone();
                 let dial_target = addr_s.strip_prefix("tcp://").unwrap_or(&addr_s).to_owned();
+                let expected_hid = known_hid_for_addr.clone();
                 probe_handles.push(tokio::spawn(async move {
                     if delay_ms > 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                     }
-                    if let Ok(Ok(())) = tokio::time::timeout(
+                    // S08 / GH #97: Require real KRP WebSocket 101 + host proof instead of raw
+                    // TCP SYN-ACK so transparent proxies cannot push dead addresses to slot #1.
+                    if kuku_remote::ws::probe_krp_endpoint_alive(
+                        &dial_target,
+                        expected_hid.as_deref(),
                         std::time::Duration::from_millis(per_sock_timeout_ms),
-                        kuku_remote::ws::probe_tcp_addr_with_tun_bypass(&dial_target),
                     )
                     .await
                     {
@@ -4219,6 +4249,24 @@ fn is_direct_p2p_media_blackholed(host_id: &str) -> bool {
     false
 }
 
+/// S03: Normal `smart_connect` must ignore `silent_upgrade_only` blackhole entries (which only
+/// suppress background silent-upgrade probes, NOT user/auto connects!), and clear stale entries
+/// whenever `NetworkEnvManager` epoch changed.
+fn is_direct_p2p_media_blackholed_for_smart_connect(host_id: &str) -> bool {
+    let clean = host_id.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    if let Ok(mut g) = blackholed_direct_hosts_map().lock() {
+        g.retain(|_, entry| now < entry.until);
+        return g
+            .get(clean)
+            .is_some_and(|entry| now < entry.until && !entry.silent_upgrade_only);
+    }
+    false
+}
+
 fn should_skip_silent_upgrade_for_blackhole(host_id: &str, did_nic_change: bool) -> bool {
     if did_nic_change {
         clear_direct_p2p_media_blackholed(host_id);
@@ -4382,6 +4430,15 @@ async fn reconnect_host_via_relay_inner(
             is_zero_frame_direct_lan = existing
                 .direct_network()
                 .map_or_else(|| existing.is_lan_direct(), kuku_remote::DirectNetwork::is_lan);
+            // S01: A demonstrably healthy LAN TCP control plane (`0 < rtt < 25ms`, recent Pong)
+            // is a capture/keyframe stall rather than a transport blackhole — never blacklist it.
+            let healthy_lan_ctrl = is_zero_frame_direct_lan
+                && existing.live_rtt_ms() > 0
+                && existing.live_rtt_ms() < 25
+                && existing.last_pong_age_ms().is_none_or(|age| age < 3_000);
+            if healthy_lan_ctrl {
+                is_zero_frame_direct_blackhole = false;
+            }
         }
     }
     if is_zero_frame_direct_blackhole {
@@ -5383,6 +5440,9 @@ async fn try_silent_upgrade_connection_inner(
             return Ok(Some(view));
         }
         kuku_remote_backend::session_orchestrator::SilentUpgradePrecheck::DeferredForLiveWorkloads => {
+            // S06: Record backoff on deferred silent-upgrade probes so live workloads do not
+            // spin in a 5-second zero-backoff probe storm.
+            record_silent_upgrade_failure(&state, clean_hid);
             return Ok(None);
         }
         kuku_remote_backend::session_orchestrator::SilentUpgradePrecheck::ProceedWithDirectProbe => {}
@@ -5897,10 +5957,11 @@ async fn handoff_reconnect_host_inner(
         .unwrap_or((None, None, None, None));
 
     let chosen_sh = resolve_preferred_self_hosted_relay(&state, None);
+    // S18: Preserve self-hosted/private-cloud scope UID even when `cloud_url_opt` is configured
+    // so trusted reconnect tickets do not fall back to `None` and re-prompt for PIN!
     let effective_uid = acc_uid_opt.or_else(|| {
         chosen_sh
             .as_ref()
-            .filter(|_| cloud_url_opt.is_none())
             .map(|sh| kuku_proto::private_node_scope_id(sh.access_token.as_deref()))
     });
 
@@ -7108,6 +7169,10 @@ pub struct RemoteSessionLiveMeta {
     pub targets_hash: u64,
     #[serde(default)]
     pub latest_frame_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pong_age_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_video_frames_rx: Option<u64>,
 }
 
 fn compute_targets_topology_hash(targets: &[RemoteTargetSummary]) -> u64 {
@@ -7185,6 +7250,8 @@ pub fn poll_remote_live_meta(
         session_state: session_state.to_owned(),
         targets_hash,
         latest_frame_seq,
+        last_pong_age_ms: client.last_pong_age_ms(),
+        tcp_video_frames_rx: Some(client.reliable_stream_video_frames_rx()),
     })
 }
 

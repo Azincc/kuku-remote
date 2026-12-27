@@ -321,6 +321,22 @@ cargo build --release -p kuku-remote-agent
 
 Merci à **[LINUX DO](https://linux.do/)** et à toutes les personnes qui contribuent du code, des signalements et des idées — notamment [@WilliamWang1721](https://github.com/WilliamWang1721), [@jtao1395](https://github.com/jtao1395), [@ultraypy](https://github.com/ultraypy) et [@MonteNegroX](https://github.com/MonteNegroX).
 
+<!-- KUKU-CONTRIBUTORS:START -->
+### Contributeurs communautaires
+
+Merci aux **4** contributeurs pour le code, les retours et les nœuds relais.
+
+<a href="https://remote.kukuvm.com/fr/contributors/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/contributors-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/contributors-light.png" />
+    <img alt="KuKu Remote Contributors" src="./assets/readme/contributors-light.png" />
+  </picture>
+</a>
+
+[Voir tous les contributeurs, classements et pool Premium →](https://remote.kukuvm.com/fr/contributors/)
+<!-- KUKU-CONTRIBUTORS:END -->
+
 ---
 
 ## Star History

@@ -321,6 +321,22 @@ cargo build --release -p kuku-remote-agent
 
 Спасибо **[LINUX DO](https://linux.do/)** и всем, кто вносит код, отчёты и идеи, включая [@WilliamWang1721](https://github.com/WilliamWang1721), [@jtao1395](https://github.com/jtao1395), [@ultraypy](https://github.com/ultraypy) и [@MonteNegroX](https://github.com/MonteNegroX).
 
+<!-- KUKU-CONTRIBUTORS:START -->
+### Участники сообщества
+
+Спасибо **4** участникам за код, отзывы и релейные узлы сообщества.
+
+<a href="https://remote.kukuvm.com/ru/contributors/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/contributors-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/contributors-light.png" />
+    <img alt="KuKu Remote Contributors" src="./assets/readme/contributors-light.png" />
+  </picture>
+</a>
+
+[Смотреть всех участников, рейтинги и премиум-пул →](https://remote.kukuvm.com/ru/contributors/)
+<!-- KUKU-CONTRIBUTORS:END -->
+
 ---
 
 ## История звёзд

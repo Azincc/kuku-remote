@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_STREAM, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
@@ -33,7 +34,9 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
     ID3D11VideoProcessorOutputView,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetThreadErrorMode, THREAD_ERROR_MODE,
 };
@@ -404,7 +407,6 @@ impl SharedD3d11BgraTexture {
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
         let device_ptr = device.as_raw() as usize;
         if let Ok(mut pool) = gpu_bgra_tex_pool().lock()
             && let Some(pos) = pool.iter().position(|e| {
@@ -421,7 +423,10 @@ impl SharedD3d11BgraTexture {
                 }),
             });
         }
-        let desc = D3D11_TEXTURE2D_DESC {
+        // D3D11 `CreateVideoProcessorInputView` on NVIDIA/WDDM drivers requires `RENDER_TARGET`
+        // (alongside `SHADER_RESOURCE`) on BGRA input surfaces; fall back to `BindFlags: 0` if a
+        // driver rejects the combined flags (`#113`).
+        let mut desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
             MipLevels: 1,
@@ -432,15 +437,22 @@ impl SharedD3d11BgraTexture {
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
         let mut tex_opt: Option<ID3D11Texture2D> = None;
-        unsafe {
-            device
-                .CreateTexture2D(&desc, None, Some(&mut tex_opt))
-                .map_err(|e| format!("CreateTexture2D(shared BGRA {width}x{height}) failed: {e}"))?;
+        let create_res = unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) };
+        if create_res.is_err() {
+            desc.BindFlags = 0;
+            tex_opt = None;
+            unsafe {
+                device
+                    .CreateTexture2D(&desc, None, Some(&mut tex_opt))
+                    .map_err(|e| {
+                        format!("CreateTexture2D(shared BGRA {width}x{height}) failed: {e}")
+                    })?;
+            }
         }
         let texture = tex_opt.ok_or_else(|| "CreateTexture2D(shared BGRA) returned null".to_owned())?;
         Ok(Self {
@@ -1897,15 +1909,36 @@ impl WinD3d11NvencEncoder {
             .map_err(|e| format!("ID3D11VideoContext unavailable: {e}"))?;
         let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
             InputWidth: src_w,
             InputHeight: src_h,
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
             OutputWidth: dst_w,
             OutputHeight: dst_h,
             Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
-            ..Default::default()
         };
         let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content_desc) }
             .map_err(|e| format!("CreateVideoProcessorEnumerator failed: {e}"))?;
+        let in_support = unsafe { enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM) }
+            .map_err(|e| format!("CheckVideoProcessorFormat(BGRA) failed: {e}"))?;
+        if (in_support & (D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32)) == 0 {
+            return Err(format!(
+                "D3D11 VideoProcessor does not support BGRA input (flags=0x{in_support:x})"
+            ));
+        }
+        let out_support = unsafe { enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_NV12) }
+            .map_err(|e| format!("CheckVideoProcessorFormat(NV12) failed: {e}"))?;
+        if (out_support & (D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32)) == 0 {
+            return Err(format!(
+                "D3D11 VideoProcessor does not support NV12 output (flags=0x{out_support:x})"
+            ));
+        }
         let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }
             .map_err(|e| format!("CreateVideoProcessor failed: {e}"))?;
 
@@ -1935,6 +1968,12 @@ impl WinD3d11NvencEncoder {
 
         // Full-range RGB input -> BT.709 studio-swing YCbCr output (`YCbCr_Matrix=1 | Nominal_Range=1`).
         unsafe {
+            video_context.VideoProcessorSetStreamFrameFormat(
+                &processor,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
             let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
                 _bitfield: (1 << 2) | (1 << 4),

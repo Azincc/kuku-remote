@@ -644,6 +644,19 @@ pub fn spawn_lan_discovery_responder(
             tracing::debug!("LAN discovery responder could not bind 0.0.0.0:{discovery_port}");
             return;
         };
+        // S10 / GH #67 & #25: Proactively announce host presence on startup/reboot (2 frames,
+        // 500ms apart) so controllers auto-refresh online status without manual refresh clicks.
+        if let Ok(json) = serde_json::to_vec(&beacon_provider()) {
+            let _ = sock.set_broadcast(true);
+            let bcast = std::net::SocketAddr::from(([255, 255, 255, 255], discovery_port));
+            let _ = sock.send_to(&json, bcast).await;
+            for iface in collect_all_physical_lan_ifaces_v4() {
+                if let Some(ps) = bind_physical_lan_udp_for_iface(&iface) {
+                    let _ = ps.set_broadcast(true);
+                    let _ = ps.send_to(&json, bcast).await;
+                }
+            }
+        }
         let mut buf = [0u8; 1024];
 
         loop {
@@ -1329,6 +1342,10 @@ fn is_sdwan_overlay_unix_iface_name(lower_name: &str) -> bool {
         "wg",
         "zt",
         "radmin",
+        "sangfor",
+        "trusttun",
+        "atrust",
+        "easyconnect",
         "utun",
         "tun",
         "tap",
@@ -1934,6 +1951,10 @@ fn is_explicit_sdwan_adapter_name(desc_lower: &str, friendly_lower: &str) -> boo
         "wireguard",
         "radmin",
         "hamachi",
+        "sangfor",
+        "trusttun",
+        "atrust",
+        "easyconnect",
     ]
     .iter()
     .any(|k| combined_has(k))
@@ -3049,6 +3070,29 @@ pub fn find_primary_physical_egress_v4_for_target_if_tun_active(
         _ => {}
     }
     select_physical_egress_v4_for_target(cached_primary_physical_egress_v4_with_cellular(), target)
+}
+
+/// S03: Target-aware physical IPv6 egress selector. Prefers a physical LAN interface whose
+/// IPv6 address shares the exact `/64` prefix with `target` (preventing Linux `EHOSTUNREACH`
+/// `os error 113` when multiple global IPv6 prefixes exist), falling back to the primary
+/// physical IPv6 egress interface.
+pub fn find_physical_egress_v6_for_target(
+    target: std::net::Ipv6Addr,
+) -> Option<(std::net::Ipv6Addr, Option<u32>)> {
+    let snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+    if !snap.has_forward_proxy_tun && snap.has_sdwan_overlay {
+        return None;
+    }
+    let tgt_o = target.octets();
+    let tgt_pfx = &tgt_o[..8];
+    if let Some(matched) = snap.interfaces.iter().find(|iface| {
+        iface.class == crate::p2p::topology::InterfaceClass::PhysicalLan
+            && matches!(iface.addr, std::net::IpAddr::V6(v6) if v6.octets()[..8] == *tgt_pfx)
+    }) && let std::net::IpAddr::V6(v6) = matched.addr
+    {
+        return Some((v6, matched.if_index));
+    }
+    find_primary_physical_egress_v6_if_tun_active()
 }
 
 /// When a userspace VPN/Proxy TUN interface (`utun*` / `tun*` / `Wintun` / Fake-IP TUN) is active,
@@ -4302,8 +4346,8 @@ fn collect_unix_lan_raw_ips() -> Vec<std::net::IpAddr> {
             && !is_leaked_clash_tun;
         let is_excluded_virtual = (is_tun_proxy_unix_iface_name(&e.name) && !is_sdwan_overlay)
             || [
-                "docker", "podman", "veth", "cni", "flannel", "cali", "cilium", "awdl", "llw",
-                "anpi",
+                "docker", "br-", "virbr", "vmnet", "vboxnet", "lxcbr", "podman", "veth", "cni",
+                "flannel", "cali", "cilium", "awdl", "llw", "anpi",
             ]
             .iter()
             .any(|pfx| lower_name.starts_with(pfx));
@@ -6980,5 +7024,40 @@ wlan0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
             find_local_physical_iface_index_for_local_v4(Ipv4Addr::new(100, 64, 0, 5)),
             None
         );
+    }
+
+    #[test]
+    fn tc_024_multi_nic_lan_scan_with_5_subnets_and_self_loopback_never_panics_or_truncates() {
+        // S10 / fb_22a8d746: 5 mixed subnets + multiple IPv6s + enterprise VPN adapter names
+        // must normalize, cap per-/64 IPv6, and never panic on boundary masks/self-loopback.
+        let raw_ips: Vec<std::net::IpAddr> = vec![
+            "192.168.1.10".parse().unwrap(),
+            "192.168.50.11".parse().unwrap(),
+            "10.0.12.5".parse().unwrap(),
+            "172.19.1.20".parse().unwrap(),
+            "100.64.10.1".parse().unwrap(),
+            "2409:8a34:1:2::1".parse().unwrap(),
+            "2409:8a34:1:2::2".parse().unwrap(),
+            "2409:8a34:1:2::3".parse().unwrap(),
+            "2409:8a34:1:2::4".parse().unwrap(),
+        ];
+        let capped = cap_ipv6_ips_per_64_prefix(raw_ips, 2);
+        let v6_cnt = capped.iter().filter(|ip| ip.is_ipv6()).count();
+        assert_eq!(v6_cnt, 2, "per-/64 IPv6 cap must truncate 4 addresses to 2");
+        assert_eq!(capped.iter().filter(|ip| ip.is_ipv4()).count(), 5);
+
+        // Enterprise VPN adapter names (S07: ATrust / EasyConnect / Sangfor) recognized cleanly.
+        assert!(is_sdwan_overlay_unix_iface_name("atrust0"));
+        assert!(is_sdwan_overlay_unix_iface_name("sangfor_tun0"));
+        assert!(is_sdwan_overlay_unix_iface_name("easyconnect0"));
+        #[cfg(any(target_os = "windows", test))]
+        {
+            assert!(is_explicit_sdwan_adapter_name("sangfor trusttun adapter", "atrust"));
+            assert!(is_explicit_sdwan_adapter_name("easyconnect virtual nic", "ec0"));
+        }
+        // Prefix boundary masks 0, 16, 24, 32 never panic.
+        for plen in [0u8, 8, 16, 24, 31, 32] {
+            let _ = prefix_len_to_ipv4_mask(plen);
+        }
     }
 }

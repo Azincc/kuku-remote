@@ -3788,11 +3788,11 @@ pub fn unregister_macos_disconnect_hotkey() {
 }
 
 pub fn pause_capture_on_disconnect() {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         platform::pause_capture_on_disconnect();
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         stop_capture();
     }

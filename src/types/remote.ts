@@ -186,6 +186,8 @@ export interface RemoteSessionLiveMeta {
   session_state?: "connected" | "degraded" | "still" | string;
   targets_hash?: number;
   latest_frame_seq?: number;
+  last_pong_age_ms?: number;
+  tcp_video_frames_rx?: number;
 }
 export type RemoteNodeKind =
   | "kuku_vm_instance"

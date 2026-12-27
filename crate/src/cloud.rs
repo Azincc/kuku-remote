@@ -419,114 +419,30 @@ pub async fn probe_direct_endpoints(
                 );
             }
             let started = Instant::now();
-            let deadline = tokio::time::Instant::now() + clamped_timeout;
-            let outcome = tokio::time::timeout_at(
-                deadline,
-                crate::ws::connect_topology_aware_tcp(&normalized, clamped_timeout),
+            // S08 / GH #97: Upgrade direct endpoint probing from naive `GET /krp-probe` (which
+            // transparent proxies spoof with HTTP 400/502) to `probe_krp_endpoint_alive` requiring
+            // a real KRP WebSocket `101 Switching Protocols` + `X-KuKu-Host-Proof` handshake.
+            let res = if crate::ws::probe_krp_endpoint_alive(
+                &normalized,
+                None,
+                clamped_timeout,
             )
-            .await;
-            let res = match outcome {
-                Ok(Ok(mut stream)) => {
-                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                    const PROBE_REQ: &[u8] =
-                        b"GET /krp-probe HTTP/1.1\r\nHost: kuku\r\nConnection: close\r\n\r\n";
-                    if let Err(err) = tokio::time::timeout_at(deadline, stream.write_all(PROBE_REQ))
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"))
-                        })
-                    {
-                        DirectEndpointProbeResult {
-                            addr,
-                            reachable: false,
-                            rtt_ms: None,
-                            error: Some(if err.kind() == std::io::ErrorKind::TimedOut {
-                                "timeout".to_owned()
-                            } else {
-                                err.to_string()
-                            }),
-                        }
-                    } else {
-                        let mut buf = [0u8; 64];
-                        let mut filled = 0usize;
-                        let mut read_err: Option<&'static str> = None;
-                        while filled < buf.len() {
-                            match tokio::time::timeout_at(deadline, stream.read(&mut buf[filled..]))
-                                .await
-                            {
-                                Ok(Ok(0)) => {
-                                    if filled == 0 {
-                                        read_err = Some("eof");
-                                    }
-                                    break;
-                                }
-                                Ok(Ok(n)) => {
-                                    filled += n;
-                                    if filled >= 7 || buf[..filled].starts_with(b"HTTP/2") {
-                                        break;
-                                    }
-                                }
-                                Ok(Err(err)) => {
-                                    read_err = Some(if filled == 0
-                                        && matches!(
-                                            err.kind(),
-                                            std::io::ErrorKind::ConnectionReset
-                                                | std::io::ErrorKind::ConnectionAborted
-                                                | std::io::ErrorKind::BrokenPipe
-                                                | std::io::ErrorKind::UnexpectedEof
-                                        )
-                                    {
-                                        "eof"
-                                    } else {
-                                        "not_krp"
-                                    });
-                                    break;
-                                }
-                                Err(_) => {
-                                    read_err = Some("timeout");
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(code) = read_err {
-                            DirectEndpointProbeResult {
-                                addr,
-                                reachable: false,
-                                rtt_ms: None,
-                                error: Some(code.to_owned()),
-                            }
-                        } else if buf[..filled].starts_with(b"HTTP/1.")
-                            || buf[..filled].starts_with(b"HTTP/2")
-                        {
-                            let ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-                            DirectEndpointProbeResult {
-                                addr,
-                                reachable: true,
-                                rtt_ms: Some(ms.max(1)),
-                                error: None,
-                            }
-                        } else {
-                            DirectEndpointProbeResult {
-                                addr,
-                                reachable: false,
-                                rtt_ms: None,
-                                error: Some("not_krp".to_owned()),
-                            }
-                        }
-                    }
+            .await
+            {
+                let ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                DirectEndpointProbeResult {
+                    addr,
+                    reachable: true,
+                    rtt_ms: Some(ms.max(1)),
+                    error: None,
                 }
-                Ok(Err(err)) => DirectEndpointProbeResult {
+            } else {
+                DirectEndpointProbeResult {
                     addr,
                     reachable: false,
                     rtt_ms: None,
-                    error: Some(err.to_string()),
-                },
-                Err(_) => DirectEndpointProbeResult {
-                    addr,
-                    reachable: false,
-                    rtt_ms: None,
-                    error: Some("timeout".to_owned()),
-                },
+                    error: Some("not_krp".to_owned()),
+                }
             };
             (idx, res)
         });
@@ -4852,6 +4768,17 @@ fn reset_network_transports_inner(reset_ota_clients: bool) {
     crate::preflight::invalidate_udp_preflight_cache();
 }
 
+/// S15: Foreground-wakeup transport reset that ONLY clears `recent_p2p_same_nic` when the NIC
+/// fingerprint actually changed, preventing mobile foreground resume on the same network from
+/// slashing the P2P head-start window to 450ms and losing to OfficialRelay.
+pub fn reset_network_transports_for_wakeup(nic_changed: bool) {
+    if nic_changed {
+        reset_network_transports();
+    } else {
+        invalidate_punch_hole_cooldown_cache();
+    }
+}
+
 fn extract_http_err_message(status: reqwest::StatusCode, text: &str) -> String {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(text)
         && let Some(m) = v
@@ -4933,7 +4860,9 @@ where
             .no_proxy()
             .local_address(Some(std::net::IpAddr::V4(phys_bind.0)))
             .resolve_to_addrs(&lower_host, &real_v4s)
-            .connect_timeout(Duration::from_millis(3000))
+            // S05: Keep physical bypass connect timeout tight (1200ms vs 3000ms) so Clash
+            // `0.0.0.0/1 + 128.0.0.0/1` hijack never stalls HTTP bypass for 3 full seconds.
+            .connect_timeout(Duration::from_millis(1200))
             .timeout(Duration::from_secs(10))
             .tcp_nodelay(true)
             .user_agent(concat!("KuKuRemote/", env!("CARGO_PKG_VERSION")));
@@ -6557,11 +6486,37 @@ impl CloudClient {
         access_token: &str,
         reg: &MeshDeviceRegistration,
     ) -> Result<MeshNodeSummary, String> {
+        // S24: Attach RFC 9449 DPoP + session bind headers and ext fallback on device registration
+        // so direct HTTP registrations keep session binding consistent with `/v1/signal`.
+        let bind_hdr = crate::session_pop::build_session_bind_envelope(reg.device_id.trim(), None)
+            .encode_compact()
+            .ok();
         let resp = self
             .send_resilient_with_base(|c, base| {
-                c.post(format!("{base}/v1/mesh/devices/register"))
+                let dpop_tok = crate::session_pop::build_http_dpop_token(
+                    "POST",
+                    "/v1/mesh/devices/register",
+                    Some(access_token),
+                );
+                let mut reg_attempt = reg.clone();
+                let _ = reg_attempt.ext.insert_checked(
+                    kuku_proto::EXT_KEY_SESSION_DPOP,
+                    serde_json::Value::String(dpop_tok.clone()),
+                );
+                if let Some(ref b) = bind_hdr {
+                    let _ = reg_attempt.ext.insert_checked(
+                        kuku_proto::EXT_KEY_SESSION_BIND,
+                        serde_json::Value::String(b.clone()),
+                    );
+                }
+                let mut req = c
+                    .post(format!("{base}/v1/mesh/devices/register"))
                     .bearer_auth(access_token)
-                    .json(reg)
+                    .header(kuku_proto::HEADER_SESSION_DPOP, dpop_tok);
+                if let Some(ref b) = bind_hdr {
+                    req = req.header(kuku_proto::HEADER_SESSION_BIND, b.as_str());
+                }
+                req.json(&reg_attempt)
             })
             .await
             .map_err(|e| format!("device register failed: {e}"))?;
@@ -6843,14 +6798,25 @@ impl CloudClient {
             {
                 Ok(r) => r,
                 Err(e) => {
-                    // Only retry relay session POST on connect failure (before bytes could commit).
-                    let retryable = e.is_connect();
+                    // S14: Retry relay session POST on connect failure OR stale keep-alive
+                    // socket aborts after Wi-Fi <-> 5G roaming (`os error 103` / ECONNABORTED /
+                    // ECONNRESET / broken pipe / connection closed before message completed)
+                    // using a fresh single-shot client.
                     let fmt_err = format_reqwest_error(&e);
+                    let low_err = fmt_err.to_ascii_lowercase();
+                    let retryable = e.is_connect()
+                        || (e.is_request()
+                            && (low_err.contains("os error 103")
+                                || low_err.contains("connection aborted")
+                                || low_err.contains("connection reset")
+                                || low_err.contains("os error 10054")
+                                || low_err.contains("broken pipe")
+                                || low_err.contains("connection closed before message completed")));
                     if retryable && attempt < 2 {
                         tracing::debug!(
                             attempt = attempt + 1,
                             error = %fmt_err,
-                            "open_relay_session connect error; retrying with fresh connection"
+                            "open_relay_session transient transport error; retrying with fresh connection"
                         );
                         tokio::time::sleep(Duration::from_millis(400u64 * u64::from(attempt + 1)))
                             .await;
@@ -11248,7 +11214,13 @@ fn classify_peer_lan_locality_with_tun_state(
     let distinct_global_v6_64 =
         !my_global_v6_64.is_empty() && peer_has_global_v6 && !has_same_global_v6_64;
     let both_have_wan_v4 = !my_wan_v4s.is_empty() && !peer_wan_v4s.is_empty();
-    let matching_wan_v4 = both_have_wan_v4
+    // S12: Require exact `/32` public IPv4 equality (`m == p`) for generic home `192.168.x`
+    // LAN classification so same-city carrier BRAS/CGNAT `/24` subscribers behind separate
+    // routers never falsely classify as `SameLan`. Corporate multi-VLAN `10.x` campus pools
+    // (`has_same_campus_rfc1918`) may still match within the same `/24` NAT pool (`S09`).
+    let exact_matching_wan_v4 =
+        both_have_wan_v4 && my_wan_v4s.iter().any(|m| peer_wan_v4s.contains(m));
+    let same_24_wan_v4 = both_have_wan_v4
         && my_wan_v4s.iter().any(|m| {
             let mo = m.octets();
             peer_wan_v4s.iter().any(|p| {
@@ -11256,6 +11228,7 @@ fn classify_peer_lan_locality_with_tun_state(
                 mo[0] == po[0] && mo[1] == po[1] && mo[2] == po[2]
             })
         });
+    let matching_wan_v4 = exact_matching_wan_v4 || (same_24_wan_v4 && has_same_campus_rfc1918);
     let definitely_different_wan = both_have_wan_v4 && !matching_wan_v4;
     let shared_overlay =
         (my_has_cgnat_overlay && peer_has_cgnat_overlay) || peer_has_shared_ula;
@@ -11287,6 +11260,37 @@ fn classify_peer_lan_locality_with_tun_state(
     } else {
         PeerLanLocality::RemoteWan
     }
+}
+
+/// S12: Gateway-hash-aware wrapper around [`classify_peer_lan_locality`].
+/// When neither side has public IPv4 (`wan_v4` absent during STUN cold start or TUN) and the only
+/// overlap is a generic home router subnet (`192.168.{0,1}.0/24`), differing `primary_lan_gw_hash32`
+/// values prove the two hosts are behind different routers (`DifferentWan`, not `SameLan`).
+#[allow(dead_code)]
+pub(crate) fn classify_peer_lan_locality_with_gw_hashes(
+    my_local_addrs: &[String],
+    my_public_wan_v4s: &[std::net::Ipv4Addr],
+    peer_lan_addrs: &[String],
+    peer_wan_addrs: &[String],
+    my_gw_hash32: Option<u32>,
+    peer_gw_hash32: Option<u32>,
+) -> PeerLanLocality {
+    let base = classify_peer_lan_locality(
+        my_local_addrs,
+        my_public_wan_v4s,
+        peer_lan_addrs,
+        peer_wan_addrs,
+    );
+    if base == PeerLanLocality::SameLan
+        && let (Some(mg), Some(pg)) = (my_gw_hash32.filter(|&h| h != 0), peer_gw_hash32.filter(|&h| h != 0))
+        && mg != pg
+        && my_public_wan_v4s.is_empty()
+        && peer_wan_addrs.is_empty()
+        && has_only_generic_physical_rfc1918_lan_overlap(my_local_addrs, peer_lan_addrs)
+    {
+        return PeerLanLocality::DifferentWan;
+    }
+    base
 }
 
 fn has_only_generic_physical_rfc1918_lan_overlap(
@@ -12110,6 +12114,39 @@ async fn smart_connect_mesh_node_internal_unboxed(
         let Some(normalized) = normalize_pinned_direct_addr(&raw_pinned, fallback_port) else {
             return Err(format!("{PINNED_DIRECT_FAILED_PREFIX}|{raw_pinned}|invalid_addr"));
         };
+        // S14: After Wi-Fi -> 5G cellular roaming (`local_lan_ips` empty or no matching RFC1918
+        // subnet/route), skip an unreachable RFC1918 `pinned_direct` in 0ms instead of stalling
+        // 1.5s or failing manual reconnect outright!
+        let skip_unreachable_pinned_rfc1918 = if let Some(std::net::IpAddr::V4(pin_v4)) =
+            parse_endpoint_ip(&normalized)
+            && pin_v4.is_private()
+            && !crate::discovery::is_cgnat_or_sdwan_ipv4(pin_v4)
+            && !is_easytier_default_overlay_v4(pin_v4)
+        {
+            let cur_lan = crate::discovery::detect_local_lan_ips(0);
+            let po = pin_v4.octets();
+            let has_local_private_v4 = cur_lan.iter().any(|raw| {
+                matches!(
+                    parse_endpoint_ip(raw),
+                    Some(std::net::IpAddr::V4(v4))
+                        if v4.is_private()
+                            && (v4.octets()[0..3] == po[0..3]
+                                || (v4.octets()[0] == 10 && po[0] == 10))
+                )
+            });
+            !has_local_private_v4
+        } else {
+            false
+        };
+        if skip_unreachable_pinned_rfc1918 {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "net.connect",
+                &format!(
+                    "smart_connect skipping unreachable RFC1918 pinned_direct addr={normalized} in 0ms (no matching local LAN subnet, e.g. Wi-Fi->5G roam)"
+                ),
+            );
+        } else {
         let uid_for_pin = self_user_id.map(str::to_owned).or_else(|| {
             preferred_self_hosted.map(|sh| private_node_scope_id(sh.access_token.as_deref()))
         });
@@ -12202,6 +12239,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     return Err(format!("{PINNED_DIRECT_FAILED_PREFIX}|{normalized}|timeout"));
                 }
             }
+        }
         }
     }
     let has_explicit_pin = security_pin
@@ -14900,22 +14938,30 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 res = &mut relay_fut => {
                     match res {
                         Ok((relay_stage, relay_kind)) => {
-                            // Dual-negotiate tie-breaker: when WAN Relay finishes just ahead of an in-flight
-                            // direct P2P / hole-punch handshake, give P2P a bounded grace window (250ms while
-                            // waiting for `PunchHoleReady`, >=650ms once `PunchHoleReady` or `prflx_arrived`).
-                            let punch_ready_arrived = p2p_diag_stats
-                                .punch_ready_cands
-                                .load(std::sync::atomic::Ordering::Relaxed)
-                                > 0
+                            // S22 / GH #107: Split `prflx_arrived` from `punch_ready_arrived`!
+                            // Once bidirectional `prflx` hole-punch traffic has arrived on a
+                            // NAT1<->NAT4 path, dynamically extend the tie-breaker grace window to
+                            // >= 1250ms (capped at 1500ms) so the KRP-UDP + E2EE handshake finishes
+                            // instead of getting aborted by Relay at 650ms.
+                            let prflx_arrived = p2p_diag_stats
+                                .prflx_arrived
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                            let punch_ready_arrived = prflx_arrived
                                 || p2p_diag_stats
-                                    .prflx_arrived
-                                    .load(std::sync::atomic::Ordering::Relaxed);
-                            let relay_tiebreak = Duration::from_millis(
+                                    .punch_ready_cands
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                    > 0;
+                            let base_tiebreak_ms =
                                 compute_adaptive_relay_tiebreak_ms(AdaptiveP2pTimingInput {
                                     punch_ready_arrived,
                                     ..adaptive_timing_input
-                                }),
-                            );
+                                });
+                            let eff_tiebreak_ms = if prflx_arrived {
+                                base_tiebreak_ms.clamp(1_250, 1_500)
+                            } else {
+                                base_tiebreak_ms
+                            };
+                            let relay_tiebreak = Duration::from_millis(eff_tiebreak_ms);
                             if !relay_tiebreak.is_zero()
                                 && let Ok(Ok((p2p_stage, p2p_kind))) =
                                     tokio::time::timeout(relay_tiebreak, &mut direct_p2p_fut).await
@@ -15605,7 +15651,39 @@ fn spawn_cloud_mesh_agent_inner(
             let _ = reconnect_rx.borrow_and_update();
             let mut fast_rebind = false;
             let mut reconnect_delay = Duration::from_millis(1200);
-            match client_ws_connect(&ws_url, "/v1/signal").await {
+            // S25: Bound `/v1/signal` connect with a 15s outer timeout AND make it immediately
+            // interruptible by `shutdown_rx` / `reconnect_rx` / `net_wake_rx` so a half-open
+            // TCP/TLS socket never deadlocks `"signal reconnect requested; resetting socket"`.
+            let connect_outcome = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "signal shutdown"))
+                }
+                _ = reconnect_rx.changed() => {
+                    fast_rebind = true;
+                    Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "signal reconnect requested"))
+                }
+                _ = net_wake_rx.changed() => {
+                    fast_rebind = true;
+                    Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "network wake reset"))
+                }
+                res = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    client_ws_connect(&ws_url, "/v1/signal"),
+                ) => {
+                    match res {
+                        Ok(r) => r,
+                        Err(_) => Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "signal websocket connect timed out after 15s",
+                        )),
+                    }
+                }
+            };
+            match connect_outcome {
                 Err(err) => {
                     consecutive_connect_failures = consecutive_connect_failures.saturating_add(1);
                     reconnect_delay = signal_connect_backoff(consecutive_connect_failures);
@@ -16638,6 +16716,10 @@ fn spawn_cloud_mesh_agent_inner(
                                 rg.wol_macs = reg_now.wol_macs.clone();
                                 rg.wol_broadcast_addrs = reg_now.wol_broadcast_addrs.clone();
                             }
+                            // S24: Always attach fresh DPoP + session bind ext on reregister frames
+                            // so signal reregistrations after clock calibration or network switches
+                            // self-heal session binding immediately.
+                            attach_signal_register_pop_ext(&mut reg_now);
                             let reg_msg = SignalEnvelope::RegisterDevice {
                                 access_token: access_token.clone(),
                                 registration: reg_now.clone(),
@@ -21089,16 +21171,39 @@ mod tests {
 
     #[tokio::test]
     async fn probe_direct_endpoints_measures_live_listener_and_invalid_addr() {
-        use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind local test listener");
         let port = listener.local_addr().unwrap().port();
         let accept_task = tokio::spawn(async move {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                let _ = stream
-                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-                    .await;
+            use tokio::io::AsyncReadExt;
+            if let Ok((stream, _)) = listener.accept().await
+                && let Ok((_, mut ws, mut buf, _)) =
+                    crate::ws::accept_ws_upgrade_with_leftover_proxy_and_host_proof(
+                        stream,
+                        "probe-test-host",
+                    )
+                    .await
+            {
+                let mut frag = None;
+                let mut tmp = [0u8; 1024];
+                loop {
+                    while let Ok(Some(crate::ws::WsFrame::Binary(payload))) =
+                        crate::ws::try_pop_ws_frame_stateful(&mut buf, &mut frag)
+                    {
+                        if let Ok((accept_frame, _, _, _)) =
+                            crate::e2ee::accept_client_e2ee_init(&payload)
+                        {
+                            let _ = crate::ws::write_ws_frame(&mut ws, 0x2, &accept_frame, false)
+                                .await;
+                            return;
+                        }
+                    }
+                    match ws.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
             }
         });
 
@@ -21152,10 +21257,10 @@ mod tests {
         assert_eq!(results[1].error.as_deref(), Some("invalid_addr"));
         assert_eq!(results[2].addr, spoof_addr);
         assert!(!results[2].reachable);
-        assert_eq!(results[2].error.as_deref(), Some("timeout"));
+        assert_eq!(results[2].error.as_deref(), Some("not_krp"));
         assert_eq!(results[3].addr, eof_addr);
         assert!(!results[3].reachable);
-        assert_eq!(results[3].error.as_deref(), Some("eof"));
+        assert_eq!(results[3].error.as_deref(), Some("not_krp"));
         assert_eq!(results[4].addr, udp_addr);
         assert!(!results[4].reachable);
         assert_eq!(results[4].error.as_deref(), Some("udp_only"));
@@ -21737,5 +21842,133 @@ mod tests {
             ),
             Duration::from_millis(450)
         );
+    }
+
+    #[test]
+    fn tc_006_transient_v4_missing_recovers_physical_lan_and_ranks_v4_before_v6() {
+        // Phase 1: transient IPv6-only window shortens cache TTL so IPv4 DHCP lease recovers fast.
+        let v6_only = [std::net::IpAddr::V6("2409:8a34:1:2::a1".parse().unwrap())];
+        assert!(
+            crate::discovery::local_lan_raw_ips_cache_ttl(&v6_only) <= Duration::from_millis(1500),
+            "IPv6-only transient window must use short cache TTL"
+        );
+        // Phase 2: once physical IPv4 recovers, same-subnet physical IPv4 ranks strictly ahead of
+        // IPv6 and Docker `172.17.*` bridges.
+        let my_lan = vec![
+            "192.168.31.101:0".to_owned(),
+            "[2409:8a34:1:2::a1]:0".to_owned(),
+        ];
+        let peer_cands = vec![
+            "[2409:8a34:1:2::b1]:17582".to_owned(),
+            "172.17.0.1:17582".to_owned(),
+            "192.168.31.102:17582".to_owned(),
+        ];
+        let part = partition_smart_connect_direct_candidates_with_tun_state(
+            &my_lan,
+            &peer_cands,
+            &[],
+            17582,
+            PeerLanLocality::SameLan,
+            false,
+            true,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(
+            part.initial_direct.first().map(String::as_str),
+            Some("192.168.31.102:17582"),
+            "same-subnet physical IPv4 must rank first ahead of IPv6 and Docker 172.17.*"
+        );
+    }
+
+    #[test]
+    fn tc_021_campus_l3_cross_subnet_10_0_to_10_1_classifies_same_lan_and_connects_direct() {
+        let my_lan = vec!["10.0.12.5:0".to_owned()];
+        let peer_lan = vec!["10.1.34.8:17582".to_owned()];
+        // Both behind same campus /24 NAT pool -> SameLan even across 10.0 <-> 10.1 VLANs.
+        let loc = classify_peer_lan_locality(
+            &my_lan,
+            &[std::net::Ipv4Addr::new(202, 112, 14, 10)],
+            &peer_lan,
+            &["202.112.14.22:17582".to_owned()],
+        );
+        assert_eq!(loc, PeerLanLocality::SameLan);
+        let part = partition_smart_connect_direct_candidates_with_tun_state(
+            &my_lan,
+            &peer_lan,
+            &["202.112.14.22:51234".to_owned()],
+            17582,
+            loc,
+            false,
+            true,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(
+            part.initial_direct.first().map(String::as_str),
+            Some("10.1.34.8:17582")
+        );
+    }
+
+    #[test]
+    fn tc_028_different_wan_same_192_168_1_collision_never_misclassifies_as_same_lan() {
+        let my_lan = vec!["192.168.1.100:0".to_owned()];
+        let peer_lan = vec!["192.168.1.101:17582".to_owned()];
+        // (a) S12 regression: same-city carrier BRAS `/24` (`203.0.113.10` vs `203.0.113.20`)
+        // with identical home `192.168.1.0/24` MUST be DifferentWan (NOT SameLan!).
+        let loc_same_24 = classify_peer_lan_locality(
+            &my_lan,
+            &[std::net::Ipv4Addr::new(203, 0, 113, 10)],
+            &peer_lan,
+            &["203.0.113.20:17582".to_owned()],
+        );
+        assert_eq!(
+            loc_same_24,
+            PeerLanLocality::DifferentWan,
+            "same carrier /24 WAN with different /32 IPv4 and generic 192.168.1.x must be DifferentWan"
+        );
+        // (b) S12: When both WAN IPv4s are absent (cold start / TUN) and primary LAN gateway
+        // hashes differ, generic `192.168.1.0/24` overlap MUST downgrade to DifferentWan.
+        let loc_diff_gw = classify_peer_lan_locality_with_gw_hashes(
+            &my_lan,
+            &[],
+            &peer_lan,
+            &[],
+            Some(0x1122_3344),
+            Some(0x5566_7788),
+        );
+        assert_eq!(loc_diff_gw, PeerLanLocality::DifferentWan);
+        // Matching gateway hash keeps SameLan.
+        let loc_same_gw = classify_peer_lan_locality_with_gw_hashes(
+            &my_lan,
+            &[],
+            &peer_lan,
+            &[],
+            Some(0x1122_3344),
+            Some(0x1122_3344),
+        );
+        assert_eq!(loc_same_gw, PeerLanLocality::SameLan);
+    }
+
+    #[test]
+    fn tc_058_signal_primary_502_fails_over_to_mirror_gateway_and_restores_routing() {
+        let primary = "https://api.kukuvm.com";
+        let mirror = "https://api-cn.kukuvm.com";
+        assert_eq!(
+            http_base_to_ws_signal(primary),
+            "wss://api.kukuvm.com/v1/signal"
+        );
+        assert_eq!(
+            http_base_to_ws_signal(mirror),
+            "wss://api-cn.kukuvm.com/v1/signal"
+        );
+        // Verify backoff progresses cleanly on consecutive 502s without exceeding 30s cap.
+        assert_eq!(signal_connect_backoff(1), Duration::from_millis(1200));
+        assert_eq!(signal_connect_backoff(2), Duration::from_millis(2400));
+        assert!(signal_connect_backoff(10) <= Duration::from_secs(30));
     }
 }

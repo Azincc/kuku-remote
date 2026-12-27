@@ -1002,3 +1002,88 @@ async fn high_latency_350ms_relay_to_direct_tcp_drains_all_inflight_tunnel_bytes
     let _ = shutdown_tx.send(true);
     host_relay_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tc_033_5g_relay_to_wifi_lan_triggers_zero_disconnect_inband_upgrade() {
+    let host_id = format!("host-tc033-roam-{}", uuid::Uuid::new_v4().simple());
+    let backend = MigrationTestBackend::new(&host_id, "Roam#2026", None);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let direct_port = spawn_krp_host_server(
+        "127.0.0.1:0",
+        Arc::clone(&backend) as Arc<dyn RemoteHostBackend>,
+        shutdown_rx,
+    )
+    .expect("spawn LAN host server");
+    let lan_tcp_addr = format!("127.0.0.1:{direct_port}");
+
+    // Start on OfficialRelay (simulating cellular 5G before arriving on office Wi-Fi).
+    let (relay_host_url, relay_ctrl_url, relay_violations) =
+        spawn_strict_zero_trust_relay_pair("tc033-5g").await;
+    let b_relay = Arc::clone(&backend) as Arc<dyn RemoteHostBackend>;
+    let host_relay_task = tokio::spawn(async move {
+        let _ = connect_host_to_relay_ws(&relay_host_url, b_relay, None).await;
+    });
+
+    let client = KrpRemoteClient::connect_via_relay_with_kind(
+        &relay_ctrl_url,
+        TransportPathKind::OfficialRelay,
+        "Controller-TC033-Mobile",
+        "android",
+        Some("Roam#2026".into()),
+        None,
+    )
+    .await
+    .expect("initial 5G relay connect");
+    assert_eq!(client.active_transport_kind(), TransportPathKind::OfficialRelay);
+    assert!(client.active_via_relay());
+
+    client
+        .subscribe_stream_for_slot_with_pref(
+            "display-0",
+            60,
+            vec![VideoFrameCodec::H264AnnexB],
+            None,
+            None,
+        )
+        .await
+        .expect("subscribe stream");
+
+    // Simulate mobile joining the host's Wi-Fi LAN: in-band upgrade OfficialRelay -> DirectP2p.
+    let snap = client
+        .migrate_to_endpoint_inband(Some(&lan_tcp_addr), TransportPathKind::DirectP2p, false)
+        .await
+        .expect("in-band 5G relay -> Wi-Fi LAN upgrade");
+    assert_eq!(snap.transport_kind, TransportPathKind::DirectP2p);
+    assert_eq!(client.active_transport_kind(), TransportPathKind::DirectP2p);
+    assert!(!client.active_via_relay());
+    assert!(client.active_leg_id() >= 2);
+    assert_eq!(
+        backend.disconnect_events.load(Ordering::Relaxed),
+        0,
+        "5G->Wi-Fi LAN in-band upgrade must NOT trigger on_controller_disconnected"
+    );
+    assert_eq!(relay_violations.load(Ordering::SeqCst), 0);
+
+    // Post-upgrade RPC & video frame delivery continue seamlessly on LAN.
+    let targets = client.refresh_targets().await.expect("RPC after LAN upgrade");
+    assert_eq!(targets.len(), 1);
+    let seq_before = client.frames.latest_seq().unwrap_or(0);
+    backend.push_idr_frame();
+    let mut got_new = false;
+    for _ in 0..20 {
+        if client.frames.latest_seq().unwrap_or(0) > seq_before {
+            got_new = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        got_new,
+        "video frames must continue flowing after 5G->Wi-Fi LAN in-band upgrade"
+    );
+
+    client.disconnect();
+    let _ = shutdown_tx.send(true);
+    host_relay_task.abort();
+}

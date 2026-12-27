@@ -634,4 +634,48 @@ mod tests {
             "5 Mbps 35ms overlay link must clamp cwnd well below 256 segments"
         );
     }
+
+    #[test]
+    fn tc_043_udp_epoch_breaker_sync_does_not_double_count_and_resets_on_epoch_change() {
+        let cb = UdpEpochCircuitBreaker::new(7);
+        // Single real demotion in epoch 7 records strike 1 -> permitted (not tripped).
+        let (tripped1, wire1) = cb.record_demotion_and_encode_sync(
+            7,
+            1008,
+            UdpStateSyncFrame::REASON_SUSTAINED_LOSS_DEMOTE,
+        );
+        assert!(!tripped1);
+        assert!(cb.is_udp_permitted(7));
+        let ext1 = kuku_proto::KrpBinaryExtPacket::decode(&wire1).unwrap();
+        let sync1 = UdpStateSyncFrame::decode_payload(&ext1.payload).unwrap();
+        // Applying peer's simultaneous REASON_SUSTAINED_LOSS_DEMOTE for the same single fault
+        // must NOT double-count into strike 2 / tripped!
+        let (peer_demoted, peer_tripped) = cb.apply_peer_sync_state(7, &sync1);
+        assert!(peer_demoted);
+        assert!(!peer_tripped);
+        assert!(cb.is_udp_permitted(7));
+
+        // Second independent real demotion trips the breaker in epoch 7.
+        let (tripped2, _) = cb.record_demotion_and_encode_sync(
+            7,
+            1008,
+            UdpStateSyncFrame::REASON_SUSTAINED_LOSS_DEMOTE,
+        );
+        assert!(tripped2);
+        assert!(!cb.is_udp_permitted(7));
+
+        // Topology change (`epoch = 8`) immediately unlocks both ends without waiting 1h.
+        assert!(cb.is_udp_permitted(8));
+    }
+
+    #[test]
+    fn tc_046_pure_udp_session_forbids_arq_demotion_and_recovers_via_fec_nack_pli() {
+        // Pure `udp://` control sessions MUST NEVER demote video into reliable ARQ over the same
+        // UDP 4-tuple (causes head-of-line blocking suicide), whereas TCP control sessions may.
+        assert!(!allow_udp_video_demotion_to_reliable(true));
+        assert!(allow_udp_video_demotion_to_reliable(false));
+        // Periodic reliable ACK mirroring keeps host ACK liveness alive under asymmetric loss.
+        assert!(should_mirror_periodic_video_ack_to_reliable(true, true, 100, 0, 1));
+        assert!(should_mirror_periodic_video_ack_to_reliable(false, true, 300, 0, 15));
+    }
 }

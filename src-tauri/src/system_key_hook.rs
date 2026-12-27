@@ -2126,6 +2126,7 @@ mod imp {
                 });
             }
         }
+
         if swallow {
             1
         } else {

@@ -157,6 +157,14 @@ impl SimHost {
         }
     }
 
+    /// SEAM-1: Hot-swaps a simulated host's NICs and OS routing table (e.g. Wi-Fi <-> 5G
+    /// roaming or transient IPv4 lease drop) while clearing stale IPv6 SPI conntrack entries.
+    pub fn swap_nics(&mut self, nics: Vec<SimNic>, routes: Vec<SimRoute>) {
+        self.nics = nics;
+        self.routes = routes;
+        self.ipv6_conntrack.clear();
+    }
+
     /// Selects the egress NIC and source IP according to longest-prefix-match OS routing,
     /// or forces a specific bound NIC when `bound_nic_id` is provided.
     pub fn select_egress(

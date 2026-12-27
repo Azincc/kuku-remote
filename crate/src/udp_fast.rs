@@ -1212,7 +1212,18 @@ impl UdpVideoReassembler {
         let mut loss_detected = false;
         self.in_flight.retain(|&s, f| {
             let max_seq_gap = if f.frag_total >= 16 { 48 } else { 32 };
-            let expired = now.saturating_duration_since(f.started_at) >= Duration::from_millis(650)
+            // S20: Large 4K IDR frames (>= 64 fragments) take longer to retransmit & reassemble
+            // over SD-WAN/Wi-Fi than small P-frames; scale expiry dynamically up to 1400ms
+            // instead of hard-dropping at 650ms and triggering a 2.5s orphan-P-frame drought!
+            let max_age_ms: u64 = if f.frag_total >= 128 {
+                1_400
+            } else if f.frag_total >= 48 {
+                950
+            } else {
+                650
+            };
+            let expired = now.saturating_duration_since(f.started_at)
+                >= Duration::from_millis(max_age_ms)
                 || frame_seq.saturating_sub(s) >= max_seq_gap;
             if expired {
                 loss_detected = true;
@@ -2286,6 +2297,13 @@ impl HostUdpSessionHandle {
             return false;
         }
         self.slot.active_peer_addr().is_some()
+    }
+
+    /// S20: Clears `rx_confirmed` when the host demotes UDP video to TCP so the host NEVER
+    /// blindly resumes blasting UDP frames before the controller finishes its cooldown and
+    /// re-confirms readiness via `MtuBurstProbe`.
+    pub fn reset_rx_confirmed_on_demote(&self) {
+        self.slot.rx_confirmed.store(false, Ordering::Relaxed);
     }
 
     pub fn update_rtx_bitrate_bps(&self, target_bps: u32) {
@@ -6536,5 +6554,33 @@ mod tests {
         })
         .await
         .expect("mux must observe UDP_PKT_RELAY_BIND_ACK on fallback OS/TUN socket");
+    }
+
+    #[test]
+    fn tc_045_oversized_4k_idr_exceeding_max_frags_falls_back_single_frame_without_tripping_udp_session() {
+        // S20 / fb_5fba357f & fb_22ceb923: Verify oversized 3.3 MiB / 3461-frag 4K IDR exceeds
+        // both legacy (1200) and modern (2800) frag caps (signaling single-frame TCP fallback),
+        // while a large 160-frag IDR gets the extended 1400ms reassembly eviction window (not 650ms).
+        let oversized_bytes = 3_321_972usize;
+        let frags_at_960 = oversized_bytes.div_ceil(960);
+        assert!(frags_at_960 > 2800, "3.3 MiB IDR exceeds 2800 frag cap ({frags_at_960})");
+
+        let mut reasm = UdpVideoReassembler::default();
+        let t0 = Instant::now();
+        // Build a synthetic 160-fragment IDR (`frag_idx = 0`, `frag_total = 160`, `frame_seq = 10`).
+        let mut pkt = vec![0u8; 8 + 64];
+        pkt[0..4].copy_from_slice(&10u32.to_le_bytes());
+        pkt[4..6].copy_from_slice(&0u16.to_le_bytes());
+        pkt[6..8].copy_from_slice(&160u16.to_le_bytes());
+        let _ = reasm.push_fragment(&pkt, t0);
+        // At t + 900ms (past the old 650ms hard cutoff), a 160-frag IDR must STILL be retained!
+        let loss_at_900 = reasm.evict_stale(11, t0 + Duration::from_millis(900));
+        assert!(
+            !loss_at_900,
+            "large 160-frag 4K IDR must NOT be evicted at 900ms (extended 1400ms window)"
+        );
+        // At t + 1450ms, stale IDR is cleanly evicted.
+        let loss_at_1450 = reasm.evict_stale(11, t0 + Duration::from_millis(1450));
+        assert!(loss_at_1450);
     }
 }

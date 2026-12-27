@@ -10,7 +10,7 @@ pub mod ice;
 pub mod path_manager;
 pub mod puncher;
 pub mod scheduler;
-#[cfg(test)]
+#[cfg(any(test, feature = "p2p-sim-test"))]
 pub mod sim;
 pub mod socket_mux;
 pub mod stun_nat;

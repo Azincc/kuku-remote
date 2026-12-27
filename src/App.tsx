@@ -1771,12 +1771,18 @@ export default function App() {
     rxKbps: number;
     rttMs: number;
     udpActive: boolean;
+    isLan: boolean;
+    lastPongAgeMs: number | null;
+    tcpVideoFramesRx: number;
   }>({
     decodeEmaMs: 6,
     jitterEmaMs: 4,
     rxKbps: 0,
     rttMs: 0,
     udpActive: false,
+    isLan: false,
+    lastPongAgeMs: null,
+    tcpVideoFramesRx: 0,
   });
   const [pointerSpeed, setPointerSpeed] = useState<number>(() => {
     if (typeof window === "undefined") return 1.0;
@@ -12868,6 +12874,39 @@ export default function App() {
         showToast(tFuncRef.current("stage.zeroFrameNoRelayAvailableToast"));
         return false;
       }
+      const tel = liveTelemetryRef.current;
+      const isLanNow =
+        tel.isLan ||
+        Boolean(curHost.is_lan) ||
+        curHost.direct_network === "lan";
+      if (
+        !shouldEscalateZeroFrameReconnectToRelay({
+          transportKind: curTransport,
+          hasFirstFrame: hasFirstFrameRef.current,
+          renderedFrames: renderedFramesInSessionRef.current,
+          lastSeq: lastSeqRef.current,
+          elapsedMs: nowPerf - startedAt,
+          minElapsedMs: 8000,
+          isLanDirect: isLanNow,
+          liveRttMs: tel.rttMs,
+          lastPongAgeMs: tel.lastPongAgeMs,
+          controlPlaneHealthy: Boolean(curHost.connected),
+        })
+      ) {
+        if (isLanNow && tel.rttMs > 0 && tel.rttMs < 25) {
+          logDiag(
+            "info",
+            "video.watchdog",
+            `zero-frame direct_p2p on healthy LAN (rtt=${tel.rttMs}ms, tcp_frames=${tel.tcpVideoFramesRx}) persisted ${Math.round(nowPerf - startedAt)}ms; preserving LAN link and requesting fresh keyframe instead of relay teardown`
+          );
+          if (activeTargetIdRef.current) {
+            void remoteApi
+              .requestRemoteKeyframe(activeHostId)
+              .catch(() => {});
+          }
+        }
+        return false;
+      }
       logDiag(
         "warn",
         "video.watchdog",
@@ -17391,6 +17430,15 @@ export default function App() {
           if (typeof meta.live_rtt_ms === "number" && meta.live_rtt_ms > 0) {
             liveTelemetryRef.current.rttMs = meta.live_rtt_ms;
             setLiveRttMs((prev) => (prev === meta.live_rtt_ms ? prev : meta.live_rtt_ms!));
+          }
+          if (typeof meta.is_lan === "boolean") {
+            liveTelemetryRef.current.isLan = meta.is_lan;
+          }
+          if (typeof meta.last_pong_age_ms === "number") {
+            liveTelemetryRef.current.lastPongAgeMs = meta.last_pong_age_ms;
+          }
+          if (typeof meta.tcp_video_frames_rx === "number") {
+            liveTelemetryRef.current.tcpVideoFramesRx = meta.tcp_video_frames_rx;
           }
           {
             const curMetaTransport =
@@ -23366,6 +23414,13 @@ export default function App() {
             renderedFrames: renderedFramesInSessionRef.current,
             lastSeq: lastSeqRef.current,
             elapsedMs: zeroFrameElapsedMs,
+            isLanDirect:
+              liveTelemetryRef.current.isLan ||
+              Boolean(activeHost.is_lan) ||
+              activeHost.direct_network === "lan",
+            liveRttMs: liveTelemetryRef.current.rttMs,
+            lastPongAgeMs: liveTelemetryRef.current.lastPongAgeMs,
+            controlPlaneHealthy: Boolean(activeHost.connected),
           })
         ) {
           void triggerZeroFrameRelayFailover(targetHostId, targetId).then((switched) => {

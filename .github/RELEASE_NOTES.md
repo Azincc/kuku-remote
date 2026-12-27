@@ -1,25 +1,39 @@
-# KuKu Remote `v0.1.9.049` (2026-12-27)
+# KuKu Remote `v0.1.9.050` (2026-12-28)
 
-**Fix 80s stale-IPv6 direct-dial hang, unabortable connect cancel lockup, cross-window duplicate reconnect race, and 0-frame stage UX**  
-*修复直连书签旧 IPv6 拖慢 80s、取消连接未中止后端直连锁与跨窗口重复重连及 0 帧等待体验*
+**Comprehensive P2P & LAN direct stability fixes and automated regression suite & Merge PR #115 IME fixes, fix NVENC zero-copy 0x80070057 (#113), Win10 MttVDD recovery, Linux pre-login self-healing, and macOS SCStream zero-frame stall**  
+*P2P 与局域网直连全链路稳定性修复与自动化回归、合入 PR #115 输入法修复、修复 RTX 4090 D NVENC 零拷贝 (#113)、Win10 虚拟屏零输出恢复、Ubuntu 登录前服务自愈与 macOS SCStream 零帧假活*
 
 ### 🐛 Bug Fixes
-- **`connect`**: Stop appending TCP-failed stale tier2_other IPv6 endpoints when pre-probe already found reachable targets; stop retrying alternate IPs on post-E2EE REMOTE_RPC_TIMED_OUT while preserving highest-progress error priority; enforce total direct-dial wall budget (40s manual / 15s auto-reconnect)
-- **`connect`**: Add watch-based abortable pending direct-connect registry and cancel_pending_direct_connect IPC so cancelling, disconnecting, or starting a new manual connect immediately aborts in-flight dials and releases connect_lock_for without 2-4m pileup or ghost disconnects; deduplicate cloud-mesh connects
-- **`ui`**: Prevent main window from running duplicate 6s auto-reconnects for hosts owned by an open standalone stage window; cap consecutive 0-frame reconnects at 3 before surfacing exhausted diagnostics; add 3.2s slow-connect timer & route-switch button to DesktopSplitHome connecting card, guard no-op switch button without hostId, and add clear pre-first-frame title, Switch IP, Disconnect & Back buttons, and relay-unavailable toast to the 0-frame stage card
+- **`net`**: Fix pre-frame0 UDP demote burst triggering 1h breaker lockout, ephemeral UDP port leakage into TCP probe pools, and healthy LAN zero-frame teardown to relay
+- **`net`**: Fix host list_targets blocking on session runtime, macOS disconnect capture lock contention, EMFILE listener spin, Fake-IP/VPN/cross-subnet/wakeup/OTA reconnect resilience
+- **`input`**: Merge community PR #115 (fixes #114, thanks @Ryan119911): remove cross-process WM_IME_CONTROL(IMC_SETOPENSTATUS) and 25ms reassert thread with blur IME restore; only emit KEYEVENTF_KEYUP for tracked/OS-down modifiers in Windows ReleaseAll; restrict Linux wake_screen KEY_LEFTSHIFT tap to pre-login/lockscreen sessions
+- **`windows`**: Fix Windows NVENC GPU zero-copy CreateVideoProcessorInputView E_INVALIDARG (0x80070057) (#113) by adding D3D11_BIND_RENDER_TARGET (with BindFlags=0 fallback), nominal 60/1 rates, CheckVideoProcessorFormat, and disabling auto-processing; fix MttVDD pipe-alive 0-output cmd=none lockout with RELOAD_DRIVER/safe-XML/PnP bounce recovery, accurate host status, Zako adapter classification, and Win10 os_build telemetry
+- **`linux`**: Harden Ubuntu Linux pre-login kuku-remote.service upgrades and reboot recovery: add StartLimitIntervalSec=0 and strip (deleted) ExecStart paths, heal units with reset-failed + restart in postinst/install-linux.sh, avoid blocking boot bind on cloud profile refresh, add DHCP NIC-change LAN beacon re-broadcast, show Desktop pre-login service state in kuku-remote-agent status, and add DPMS-off DRM monitor fallback for wake recovery
+- **`macos`**: Fix macOS stalled zero-frame SCStream (_active=YES, _lastPixelBuf=NULL) with rate-limited single-shot Frame-0 fallback and 1.5s stalled auto-restart; fix pause_capture_on_disconnect killing active reconnected sessions at 2.5s; offload remaining 5 sync backend.list_targets() calls on kuku-krp-session; send single VIDEO_ACK_FLAG_DEMOTE_UDP on is_pre_frame0_cold; fix 3 TS errors in App.tsx and parallel test cloud-lease isolation
+
+### ✨ Improvements & Architecture
+- **`net`**: Tune 4K IDR UDP reassembly window, pseudo-LAN detection hysteresis, and symmetric NAT prflx tiebreak; add 62-case deterministic P2P regression suite
 
 ### 📋 中文更新说明
-- **[修复 · `connect`]** 修复书签直连在 TCP 预检已命中可达地址后仍盲目追加不可达旧 IPv6 候选、同一已连通主机 Hello→Welcome 超时（REMOTE_RPC_TIMED_OUT）仍重复尝试备用 IP 并用末尾旧 IPv6 超时覆盖真实错误导致单次连接卡满 80.2 秒的问题，并补齐直连总耗时预算（手动 40s / 自动重连 15s）
-- **[修复 · `connect`]** 新增可中断的后端直连取消注册表与 cancel_pending_direct_connect 命令：取消连接、断开主机或发起新的手动直连时立即中止在途直连并释放连接锁，根治连接锁 FIFO 排队 2~4 分钟及恢复瞬间幽灵断连；同时补齐云节点直连防重复点击去重
-- **[修复 · `ui`]** 修复桌面主窗口与独立远控窗口同时对同一离线主机触发 6 秒自动重连竞态的问题；新增连续 3 次 0 帧重连上限防止无限重置循环，为桌面主窗口连接中浮卡补齐 3.2 秒慢连接计时与换线入口，并为 0 帧等待卡片补充明确首帧等待标题、切换线路与断开返回按钮及中继不可用提示
+- **[修复 · `net`]** 修复局域网直连首帧前 UDP 降级连发误触 1 小时熔断、随机 UDP 端口 59664 混入 TCP 探活池及健康局域网 0 帧误拆连切中继问题
+- **[修复 · `net`]** 修复被控端 list_targets 同步阻塞、macOS 断连捕获锁竞争、listener EMFILE 静默空转与 Fake-IP/VPN/跨网段/休眠唤醒/OTA 续连重连稳定性问题
+- **[优化 · `net`]** 优化 4K 大 IDR UDP 重组窗口、伪局域网判定防抖与对称 NAT prflx 竞速窗口，新增 62 项确定性全场景 P2P 自动化回归测试套件
+- **[修复 · `input`]** 合入社区 PR #115（修复 #114，感谢 @Ryan119911）：移除 Windows 跨进程 WM_IME_CONTROL(IMC_SETOPENSTATUS) 与 25ms 重抑延迟线程、失焦自动恢复本机窗口 IME；Windows 被控端 ReleaseAll 仅释放实际按下或记录的修饰键；Linux 已解锁会话下 wake_screen 不再误点按 KEY_LEFTSHIFT 导致 fcitx/搜狗输入法循环切换
+- **[修复 · `windows`]** 修复 Windows NVENC GPU 零拷贝在 RTX 4090 D 等全系显卡上因 SharedD3d11BgraTexture 仅设 D3D11_BIND_SHADER_RESOURCE 导致 CreateVideoProcessorInputView 返回 0x80070057 回退 CPU 拷贝的问题（#113），并补齐 60/1 帧率描述、CheckVideoProcessorFormat 校验与关闭驱动自动后处理；修复 Windows 虚拟屏在 MttVDD 管道可达但 0 输出时 fast_path_pipe 误走 cmd=none 死锁、跳过二轮 PnP/安全 XML 恢复、状态误报就绪及漏识别 Zako 适配器的问题，补齐 os_build 与 Win10 兼容诊断
+- **[修复 · `linux`]** 修复 Ubuntu Linux 桌面版更新重启后登录前服务离线与诊断混淆：为 kuku-remote.service 补齐 StartLimitIntervalSec=0 与 (deleted) 路径清洗，postinst 与 install-linux.sh 升级时执行单元自愈、reset-failed 与 enabled 服务 restart（不再误用 try-restart）；登录前服务启动不再阻塞在云端探测，新增开机 DHCP 网卡变更检测与周期局域网发现广播；kuku-remote-agent status 支持识别并展示桌面登录前服务状态；补齐 NVIDIA DPMS 息屏下 prefer_drm 的 monitor_count=0 占位唤醒恢复
+- **[修复 · `macos`]** 修复 macOS SCStream 在静止/锁屏状态下 _active=YES 但 0 帧假活（_lastPixelBuf=NULL, _h264Seq=0）永不自愈且 requestRemoteKeyframe 为空操作的问题（新增限频单次抓屏首帧回退与 1.5s 零帧自动重启）；修复断连 2.5s 清理线程在快速重连热复用后误杀活跃捕获会话的竞态；异步化 server.rs 剩余 5 处同步 list_targets() 调用、补齐首帧前单包 VIDEO_ACK_FLAG_DEMOTE_UDP、修复 App.tsx 3 处 TypeScript 类型错误及并行单测全局云租约隔离
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@Ryan119911](https://github.com/Ryan119911)** ([#115](https://github.com/kukuvm/kuku-remote/pull/115)): Fix Windows global IME switch to English during remote sessions and nested remote (Win->Win->Ubuntu) IME oscillation (#114 / #115) · 修复 Windows 远控强切本机全局英文输入法与嵌套远控（Win→Win→Ubuntu）静置输入法中英文循环切换（#114 / #115）
 
 ### 📦 Official Build Artifacts & Verification
 
-- **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`, `kuku-remote-core-win-x64-0.1.9.049.exe.gz`
-- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.049-arm64.dmg`, `KuKu-Remote-macos-arm64-0.1.9.049.app.tar.gz`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
-- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.049-x64.dmg`, `KuKu-Remote-macos-x64-0.1.9.049.app.tar.gz`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
-- **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, `kuku-remote-core-linux-x64-0.1.9.049.gz`, static `kuku-remote-agent-*`, `kuku-linux-*`
+- **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`, `kuku-remote-core-win-x64-0.1.9.050.exe.gz`
+- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.050-arm64.dmg`, `KuKu-Remote-macos-arm64-0.1.9.050.app.tar.gz`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
+- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.050-x64.dmg`, `KuKu-Remote-macos-x64-0.1.9.050.app.tar.gz`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
+- **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, `kuku-remote-core-linux-x64-0.1.9.050.gz`, static `kuku-remote-agent-*`, `kuku-linux-*`
 - **Android (`arm64-v8a`, fixed release keystore SHA-256)**: `full`, `controller`, `agent` APKs
 - **iOS / iPadOS 14+ (`arm64`)**: `KuKu-Remote-ios-arm64-unsigned.ipa`
-- **Split UI OTA (`UIBundle`)**: `ui-bundle-0.1.9.049.tar.gz`
+- **Split UI OTA (`UIBundle`)**: `ui-bundle-0.1.9.050.tar.gz`
 - **Verification**: Every binary and Split OTA archive is accompanied by `.sha256`, `SHA256SUMS.txt`, and GitHub Build Provenance Attestation.

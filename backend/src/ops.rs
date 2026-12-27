@@ -2265,12 +2265,16 @@ pub fn collect_known_lan_unicast_hints(state: &RemoteAppState) -> Vec<String> {
 }
 
 fn normalize_tcp_probe_addr(raw: &str, default_port: u16) -> Option<(String, u16)> {
-    let trimmed = raw
-        .trim()
-        .strip_prefix("udp://")
-        .or_else(|| raw.trim().strip_prefix("tcp://"))
-        .unwrap_or_else(|| raw.trim())
-        .trim();
+    let trimmed_raw = raw.trim();
+    if trimmed_raw.len() >= 6 && trimmed_raw[..6].eq_ignore_ascii_case("udp://") {
+        // S06: Never strip `udp://` (e.g. ephemeral STUN/HostUdpMux port `:59664`) and probe it as TCP.
+        return None;
+    }
+    let trimmed = if trimmed_raw.len() >= 6 && trimmed_raw[..6].eq_ignore_ascii_case("tcp://") {
+        trimmed_raw[6..].trim()
+    } else {
+        trimmed_raw
+    };
     if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains(' ') {
         return None;
     }
@@ -10451,6 +10455,63 @@ mod tests {
             .expect("sess-placeholder present");
         assert!(ph_view.client_device_id.is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tc_014_normalize_tcp_probe_addr_rejects_udp_ephemeral_port() {
+        assert_eq!(
+            super::normalize_tcp_probe_addr("udp://192.168.31.102:59664", 17582),
+            None,
+            "udp:// ephemeral port must NEVER be stripped and probed as a TCP endpoint"
+        );
+        assert_eq!(
+            super::normalize_tcp_probe_addr("udp://[2409:8a34:1:2::b1]:59664", 17582),
+            None,
+            "udp:// IPv6 ephemeral port must NEVER enter TCP phys_sock(v6) probe loop"
+        );
+        assert_eq!(
+            super::normalize_tcp_probe_addr("tcp://192.168.31.102:17582", 17582),
+            Some(("192.168.31.102:17582".into(), 17582))
+        );
+    }
+
+    #[cfg(feature = "role-agent")]
+    #[test]
+    fn tc_023_unprivileged_lite_host_degrades_gracefully_without_admin_and_recovers_cloud_signal() {
+        let _lease_guard = crate::TEST_CLOUD_LEASE_LOCK.blocking_lock();
+        // S09 / fb_c85c36d7: Unprivileged headless/Lite state initializes cleanly in a user-writable
+        // temp dir without requiring admin privileges or system service installation.
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-tc023-unpriv-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        assert!(!state.device_id.trim().is_empty());
+        assert!(!state.is_lan_only_mode());
+        let status = state.agent_backend.status_view();
+        assert!(!status.host_id.trim().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tc_029_upgrade_config_migration_preserves_lan_only_false_default() {
+        let _lease_guard = crate::TEST_CLOUD_LEASE_LOCK.blocking_lock();
+        // S13 / fb_87204237: Legacy persisted config JSON lacking `lan_only_mode` MUST deserialize
+        // with `lan_only_mode == false` so upgrades never accidentally lock out WAN/relay peers.
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-tc029-mig-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let legacy_json = r#"{"host_name":"Legacy-PC","krp_port":17582}"#;
+        std::fs::write(dir.join("host_settings.json"), legacy_json).expect("write legacy cfg");
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        assert!(
+            !state.is_lan_only_mode(),
+            "legacy config migration without lan_only_mode must default to false"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

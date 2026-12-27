@@ -429,3 +429,158 @@ fn pin_direct_network_strings_p2p_config_and_local_profile_override_isolation() 
     // Restore original override
     let _ = set_local_network_profile_override(prev_override);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tc_008_e2ee_handshake_timeout_and_plaintext_rejection_fast_fail() {
+    use kuku_remote::client::KrpRemoteClient;
+    use kuku_remote::ws::{
+        WsFrame, accept_ws_upgrade_with_leftover, try_pop_ws_frame_stateful, write_ws_frame,
+    };
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    // Part A: Mock server replies with plaintext JSON instead of [0x7E, 0x02] E2EE accept.
+    // Client MUST reject immediately (< 500ms) with E2EE_REQUIRED without hanging.
+    let plain_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind plain");
+    let plain_port = plain_listener.local_addr().unwrap().port();
+    let plain_srv = tokio::spawn(async move {
+        let Ok((sock, _)) = plain_listener.accept().await else {
+            return;
+        };
+        let Ok((_path, mut ws_sock, mut buf)) = accept_ws_upgrade_with_leftover(sock).await else {
+            return;
+        };
+        let mut frag = None;
+        let mut tmp = [0u8; 4096];
+        loop {
+            if let Ok(Some(WsFrame::Binary(_))) = try_pop_ws_frame_stateful(&mut buf, &mut frag) {
+                let _ = write_ws_frame(&mut ws_sock, 0x1, br#"{"type":"welcome"}"#, false).await;
+                return;
+            }
+            match ws_sock.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+    });
+
+    let t0 = std::time::Instant::now();
+    let err = KrpRemoteClient::connect(
+        &format!("127.0.0.1:{plain_port}"),
+        "Controller-TC008",
+        "macos",
+        None,
+        None,
+    )
+    .await
+    .err()
+    .expect("plaintext reply during E2EE handshake must fail");
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "plaintext rejection must fast-fail, took {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        err.contains("E2EE_REQUIRED") || err.contains("unencrypted"),
+        "expected E2EE_REQUIRED error, got: {err}"
+    );
+    let _ = plain_srv.await;
+
+    // Part B: Mock server silently drops the first [0x7E, 0x01] client E2EE init frame,
+    // verifying the S04 idempotent 1.5s resend fires cleanly.
+    let resend_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind resend");
+    let resend_port = resend_listener.local_addr().unwrap().port();
+    let (resent_tx, resent_rx) = tokio::sync::oneshot::channel::<(Vec<u8>, Vec<u8>)>();
+    let resend_srv = tokio::spawn(async move {
+        let Ok((sock, _)) = resend_listener.accept().await else {
+            return;
+        };
+        let Ok((_path, mut ws_sock, mut buf)) = accept_ws_upgrade_with_leftover(sock).await else {
+            return;
+        };
+        let mut frag = None;
+        let mut tmp = [0u8; 4096];
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            while let Ok(Some(WsFrame::Binary(payload))) =
+                try_pop_ws_frame_stateful(&mut buf, &mut frag)
+            {
+                if is_client_e2ee_init_frame(&payload) {
+                    seen.push(payload);
+                    if seen.len() >= 2 {
+                        let _ = resent_tx.send((seen[0].clone(), seen[1].clone()));
+                        // Close cleanly so the client does not wait for the full connect timeout.
+                        let _ = write_ws_frame(&mut ws_sock, 0x8, &[], false).await;
+                        return;
+                    }
+                }
+            }
+            match tokio::time::timeout_at(deadline, ws_sock.read(&mut tmp)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+    });
+
+    let _ = KrpRemoteClient::connect(
+        &format!("127.0.0.1:{resend_port}"),
+        "Controller-TC008-Resend",
+        "macos",
+        None,
+        None,
+    )
+    .await;
+    let (first_init, second_init) = tokio::time::timeout(std::time::Duration::from_secs(4), resent_rx)
+        .await
+        .expect("S04 must resend [0x7E, 0x01] within 4s when host drops first packet")
+        .expect("resend channel closed");
+    assert_eq!(
+        first_init, second_init,
+        "S04 idempotent E2EE resend must transmit the exact same [0x7E, 0x01] init frame"
+    );
+    let _ = resend_srv.await;
+}
+
+#[test]
+fn tc_030_lan_only_with_overlay_enabled_switches_from_dead_wifi_to_tailscale_or_easytier() {
+    // S13: When allow_overlay=true, userspace Tailscale CGNAT (100.64.0.0/10), Tailscale ULA
+    // (fd7a:115c::/32), EasyTier (10.126.126.0/24), and Radmin (26.0.0.0/8) MUST all be accepted
+    // even when no local kernel interface matches (userspace TUN / dead Wi-Fi switchover),
+    // while public WAN IPs remain strictly blocked.
+    for overlay_ip in [
+        "100.64.10.2",
+        "100.100.200.5",
+        "fd7a:115c:1234::7",
+        "10.126.126.2",
+        "26.10.20.30",
+    ] {
+        let ip: IpAddr = overlay_ip.parse().unwrap();
+        assert!(
+            is_lan_only_allowed_ip_with_policy(ip, true),
+            "S13 overlay IP {overlay_ip} must be allowed when allow_overlay=true"
+        );
+        assert!(
+            !is_lan_only_allowed_ip_with_policy(ip, false),
+            "S13 overlay IP {overlay_ip} must be blocked when allow_overlay=false"
+        );
+    }
+
+    // Descriptor-level check for direct udp:// & ws:// overlay endpoints
+    assert!(is_lan_only_allowed_peer_desc_with_policy(
+        "udp://100.64.10.2:17582",
+        true
+    ));
+    assert!(is_lan_only_allowed_peer_desc_with_policy(
+        "ws://10.126.126.2:17582",
+        true
+    ));
+    assert!(!is_lan_only_allowed_peer_desc_with_policy(
+        "ws://10.126.126.2:17582",
+        false
+    ));
+    assert!(!is_lan_only_allowed_peer_desc_with_policy(
+        "ws://203.0.113.5:17582",
+        true
+    ));
+}

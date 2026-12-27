@@ -1614,33 +1614,11 @@ unsafe fn read_d3d11_mapped_to_rgba(
 }
 
 fn is_competing_remote_app_vdd_string(ad_name: &str) -> bool {
-    let low = ad_name.to_ascii_lowercase();
-    low.contains("uu remote")
-        || low.contains("uuremote")
-        || low.contains("uu_vdd")
-        || low.contains("uuvdd")
-        || low.contains("uu display")
-        || low.contains("netease")
-        || low.contains("gameviewer")
-        || low.contains("todesk")
-        || low.contains("sunlogin")
-        || low.contains("oray")
-        || low.contains("anydesk")
-        || low.contains("rustdesk")
+    crate::win_vdd::is_competing_remote_app_vdd_name(ad_name)
 }
 
 fn is_generic_non_mtt_idd_string(ad_name: &str) -> bool {
-    let low = ad_name.to_ascii_lowercase();
-    low.contains("parsec")
-        || low.contains("sudovda")
-        || low.contains("usb mobile")
-        || low.contains("usb display")
-        || low.contains("usbmmidd")
-        || low.contains("iddsampledriver")
-}
-
-fn is_third_party_remote_vdd_string(ad_name: &str) -> bool {
-    is_competing_remote_app_vdd_string(ad_name) || is_generic_non_mtt_idd_string(ad_name)
+    crate::win_vdd::is_generic_non_mtt_idd_name(ad_name)
 }
 
 fn is_competing_remote_app_vdd_adapter(dev_str: &str, dev_id: &str) -> bool {
@@ -1657,11 +1635,7 @@ fn is_third_party_remote_vdd_adapter(dev_str: &str, dev_id: &str) -> bool {
 }
 
 fn is_mtt_vdd_adapter_string(ad_name: &str) -> bool {
-    let low = ad_name.to_ascii_lowercase();
-    if is_third_party_remote_vdd_string(&low) {
-        return false;
-    }
-    low.contains("mttvdd") || low.contains("virtual display driver")
+    crate::win_vdd::is_mtt_vdd_adapter_name(ad_name, "")
 }
 
 pub(crate) fn is_win_rdp_display_adapter_name(desc_lower: &str) -> bool {
@@ -1672,25 +1646,7 @@ pub(crate) fn is_win_rdp_display_adapter_name(desc_lower: &str) -> bool {
 }
 
 fn is_indirect_or_virtual_adapter_name(ad_name: &str) -> bool {
-    const SUBSTRINGS: &[&str] = &[
-        "virtual",
-        "indirect",
-        "usb mobile",
-        "usb display",
-        "iddcx",
-        "idd",
-        "mttvdd",
-        "parsec",
-        "sudovda",
-        "kuku",
-        "headless",
-        "dummy",
-        "mirror",
-        "hyper-v",
-        "remote display",
-        "basic display",
-    ];
-    SUBSTRINGS.iter().any(|pat| ad_name.contains(pat))
+    crate::win_vdd::is_indirect_or_virtual_adapter_name_str(ad_name)
 }
 
 /// Returns `true` when `ad_desc` is a pure CPU software rasterizer (`DXGI_ADAPTER_FLAG_SOFTWARE (2)`
@@ -5679,10 +5635,11 @@ fn dump_win_display_adapters_for_diag(reason: &str) {
         })
         .collect();
     let joined = format_win_display_adapters_diag_summary(&entries);
+    let vdd_env = crate::win_vdd::format_vdd_env_telemetry_fields();
     kuku_proto::record_diag(
         kuku_proto::DiagLevel::Warn,
         "win.vdd",
-        &format!("VIRTUAL_DISPLAY_IDD_MISSING ({reason}) adapters=[{joined}]"),
+        &format!("VIRTUAL_DISPLAY_IDD_MISSING ({reason}) {vdd_env} adapters=[{joined}]"),
     );
 }
 
@@ -6182,8 +6139,9 @@ pub fn virtual_display_host_status() -> super::VirtualDisplayHostStatus {
     let probe = crate::win_vdd::probe_windows_vdd_environment();
     let mons = enumerate_sorted_monitors_win32();
     let (real_phys_cnt, virt_cnt, basic_only) = count_windows_display_kinds(&mons);
+    let mtt_adapter_count = crate::win_vdd::count_mtt_display_adapters();
     let any_driver = probe.wudf_registered || has_windows_virtual_display_driver();
-    let driver_active = probe.pipe_reachable || virt_cnt > 0;
+    let driver_active = crate::win_vdd::is_windows_vdd_driver_active(virt_cnt, mtt_adapter_count);
     let can_silent_install =
         is_process_elevated_win32() || crate::win_service::is_uac_bridge_available_fast();
     let driver_name = if probe.wudf_registered || probe.pipe_reachable {
@@ -6194,40 +6152,18 @@ pub fn virtual_display_host_status() -> super::VirtualDisplayHostStatus {
         String::new()
     };
 
-    let (status_code, detail) = if !probe.os_compatible {
-        (
-            "os_too_old".to_owned(),
-            format!(
-                "Windows build {} / IddCx.dll={} does not meet IddCx0102 minimum (Win10 1809+ build 17763)",
-                probe.os_build, probe.iddcx_present
-            ),
-        )
-    } else if driver_active {
-        (
-            "ready".to_owned(),
-            format!(
-                "D3D11 SwapChain · GPU: {} · {} physical / {} virtual",
-                probe.preferred_gpu, real_phys_cnt, virt_cnt
-            ),
-        )
-    } else if any_driver {
-        (
-            "driver_disabled".to_owned(),
-            format!(
-                "Driver registered ({}) but inactive; will wake automatically when needed",
-                driver_name
-            ),
-        )
-    } else {
-        (
-            "driver_missing".to_owned(),
-            format!(
-                "Offline-bundled MttVDD {} ready to install (GPU: {})",
-                crate::win_vdd::VDD_RELEASE_VERSION,
-                probe.preferred_gpu
-            ),
-        )
-    };
+    let (status_code, detail) = crate::win_vdd::classify_windows_vdd_host_status(
+        probe.os_compatible,
+        probe.os_build,
+        probe.iddcx_present,
+        probe.pipe_reachable,
+        any_driver,
+        &driver_name,
+        &probe.preferred_gpu,
+        real_phys_cnt,
+        virt_cnt,
+        mtt_adapter_count,
+    );
 
     super::VirtualDisplayHostStatus {
         supported: true,
@@ -6748,6 +6684,7 @@ fn create_virtual_display_internal(
         ),
     );
 
+    let mut attempted_zero_output_recovery = false;
     for pass in 0..2u8 {
         if std::time::Instant::now() >= deadline {
             kuku_proto::record_diag(
@@ -6765,28 +6702,64 @@ fn create_virtual_display_internal(
             ));
         }
         if pass == 1 {
-            if !allow_auto_install || provisioned_mtt || attempted_provision_mtt {
-                break;
+            let mtt_adapter_count = crate::win_vdd::count_mtt_display_adapters();
+            match crate::win_vdd::decide_vdd_create_pass1_action(
+                allow_auto_install,
+                provisioned_mtt,
+                attempted_provision_mtt,
+                mtt_adapter_count,
+                attempted_zero_output_recovery,
+            ) {
+                crate::win_vdd::VddCreatePass1Action::Abort => break,
+                crate::win_vdd::VddCreatePass1Action::RecoverZeroOutput => {
+                    attempted_zero_output_recovery = true;
+                    let pass1_rec_start = std::time::Instant::now();
+                    let recovered_count = match crate::win_vdd::recover_windows_vdd_zero_output(
+                        target_w,
+                        target_h,
+                        target_hz,
+                        desired_mtt_count,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            invalidate_windows_vdd_cache();
+                            dump_win_display_adapters_for_diag("pass1_zero_output_recovery_failed");
+                            return Err(e);
+                        }
+                    };
+                    invalidate_windows_vdd_cache();
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "win.vdd",
+                        &format!(
+                            "create_virtual_display phase=pass1_zero_output_recovery elapsed_ms={} total_elapsed_ms={} recovered_mtt_adapters={recovered_count}",
+                            pass1_rec_start.elapsed().as_millis(),
+                            started_at.elapsed().as_millis(),
+                        ),
+                    );
+                }
+                crate::win_vdd::VddCreatePass1Action::ProvisionMtt => {
+                    // Stale third-party registry remnants produced 0 virtual outputs; auto-provision MttVDD!
+                    attempted_provision_mtt = true;
+                    let pass1_prov_start = std::time::Instant::now();
+                    crate::win_vdd::ensure_windows_vdd_provisioned_and_active(
+                        target_w,
+                        target_h,
+                        target_hz,
+                        desired_mtt_count,
+                    )?;
+                    invalidate_windows_vdd_cache();
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "win.vdd",
+                        &format!(
+                            "create_virtual_display phase=pass1_provision elapsed_ms={} total_elapsed_ms={}",
+                            pass1_prov_start.elapsed().as_millis(),
+                            started_at.elapsed().as_millis(),
+                        ),
+                    );
+                }
             }
-            // Stale third-party registry remnants produced 0 virtual outputs; auto-provision MttVDD!
-            attempted_provision_mtt = true;
-            let pass1_prov_start = std::time::Instant::now();
-            crate::win_vdd::ensure_windows_vdd_provisioned_and_active(
-                target_w,
-                target_h,
-                target_hz,
-                desired_mtt_count,
-            )?;
-            invalidate_windows_vdd_cache();
-            kuku_proto::record_diag(
-                kuku_proto::DiagLevel::Info,
-                "win.vdd",
-                &format!(
-                    "create_virtual_display phase=pass1_provision elapsed_ms={} total_elapsed_ms={}",
-                    pass1_prov_start.elapsed().as_millis(),
-                    started_at.elapsed().as_millis(),
-                ),
-            );
         }
 
         let pass_started = std::time::Instant::now();
@@ -6960,6 +6933,17 @@ fn create_virtual_display_internal(
         ),
     );
     dump_win_display_adapters_for_diag("no_idle_output_after_init");
+    let probe = crate::win_vdd::probe_windows_vdd_environment();
+    let mtt_count = crate::win_vdd::count_mtt_display_adapters();
+    if mtt_count == 0 && crate::win_vdd::is_windows_10_build(probe.os_build) {
+        return Err(format!(
+            "VIRTUAL_DISPLAY_WIN10_ADAPTER_INIT_FAILED: no idle Windows virtual display output found after driver initialization (Windows 10 build {}, iddcx_present={}, pipe_reachable={}, MttVDD {} adapter init rejected)",
+            probe.os_build,
+            probe.iddcx_present,
+            probe.pipe_reachable,
+            crate::win_vdd::VDD_RELEASE_VERSION,
+        ));
+    }
     Err("VIRTUAL_DISPLAY_IDD_MISSING: no idle Windows virtual display output found after driver initialization".into())
 }
 
@@ -10518,7 +10502,12 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
                     }
                 };
                 let mut req_sys_held = false;
+                let mut req_exec_held = false;
                 let mut req_disp_held = false;
+                // S16: Windows 10/11 Modern Standby (S0ix) ignores `PowerRequestSystemRequired (1)`
+                // once the monitor turns off; holding `PowerRequestExecutionRequired (3)` keeps
+                // network & signal alive during display-off (Win7 gracefully returns 0).
+                const POWER_REQUEST_EXECUTION_REQUIRED: i32 = 3;
                 let mut applied: u32 = 0;
                 loop {
                     let next_mask = {
@@ -10556,6 +10545,13 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
                             } else if !want_sys && req_sys_held {
                                 let _ = clear_fn(pwr_req, POWER_REQUEST_SYSTEM_REQUIRED);
                                 req_sys_held = false;
+                            }
+                            if want_sys && !req_exec_held {
+                                req_exec_held =
+                                    set_fn(pwr_req, POWER_REQUEST_EXECUTION_REQUIRED) != 0;
+                            } else if !want_sys && req_exec_held {
+                                let _ = clear_fn(pwr_req, POWER_REQUEST_EXECUTION_REQUIRED);
+                                req_exec_held = false;
                             }
                             if want_disp && !req_disp_held {
                                 req_disp_held = set_fn(pwr_req, POWER_REQUEST_DISPLAY_REQUIRED) != 0;
@@ -23954,12 +23950,14 @@ mod win_unit_tests {
         for (desc, dev_id) in [
             ("parsec virtual display adapter", "root\\parsec\\vdd"),
             ("sudovda virtual display", "root\\sudovda\\0000"),
+            ("zako virtual display", "root\\zako\\0000"),
             ("usb mobile monitor virtual display", "root\\usbmmidd\\0000"),
         ] {
             assert!(is_generic_non_mtt_idd_adapter(desc, dev_id));
             assert!(!is_competing_remote_app_vdd_adapter(desc, dev_id));
             assert!(is_third_party_remote_vdd_adapter(desc, dev_id));
         }
+        assert!(is_indirect_or_virtual_adapter_name("zako display"));
         assert!(!is_third_party_remote_vdd_adapter(
             "virtual display driver",
             "root\\mttvdd\\0000"
