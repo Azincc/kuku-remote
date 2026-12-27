@@ -1688,6 +1688,21 @@ export const remoteApi = {
     }).catch(() => {});
   },
 
+  cancelPendingDirectConnect(
+    hostId?: string | null,
+    addr?: string | null
+  ): Promise<boolean> {
+    if (!hasNativeRuntime()) {
+      return Promise.resolve(false);
+    }
+    return invoke<boolean>("cancel_pending_direct_connect", {
+      hostId: hostId ?? null,
+      addr: addr ?? null,
+    })
+      .then((ok) => Boolean(ok))
+      .catch(() => false);
+  },
+
   setNativePointerLock(
     locked: boolean,
     fixXPct = 0.5,

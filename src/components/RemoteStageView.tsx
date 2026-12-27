@@ -400,6 +400,7 @@ interface RemoteStageViewProps {
     attempt: number;
     maxAttempts: number;
     exhausted: boolean;
+    zeroFrameExhausted?: boolean;
   } | null;
   onRetryReconnectNow?: () => void;
   onSendNav: (
@@ -6805,11 +6806,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             ? t("stage.stoppedOverlay")
                             : isStarting
                             ? t("stage.bootingOverlay", { name: activeTarget.name })
+                            : !hasFirstFrame && (streamStale || showZeroFrameDiagHint)
+                            ? t("stage.zeroFrameWaitingTitle")
                             : streamStale
                             ? t("stage.reconnecting")
                             : t("desk.stageProgress", { name: activeTarget.name })}
                         </div>
-                        {!isStopped && !isStarting && !streamStale && !isMobile && (
+                        {!isStopped && !isStarting && !streamStale && !showZeroFrameDiagHint && !isMobile && (
                           <ol aria-label={t("desk.stageDetails")} className="grid gap-2 border-t border-border pt-3 text-xs text-muted-foreground">
                             <li><Check />{t("proHome.connStep1")}</li>
                             <li><Check />{t("proHome.connStep2")}</li>
@@ -6836,14 +6839,40 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             )}
                           </div>
                         )}
-                        {isStopped && activeTarget.capabilities.android?.supports_vm_lifecycle && (
-                          <Button variant="default" size="sm"
-                            type="button"
-                            className="kr-kuku-floating-ctl self-center"
-                            onClick={() => onStartTarget(activeHost.host_id, activeTarget.id)}
-                          >
-                            {t("stage.startNowBtn")}
-                          </Button>
+                        {isStopped && (
+                          <div className="flex flex-wrap items-center justify-center gap-2">
+                            {activeTarget.capabilities.android?.supports_vm_lifecycle && (
+                              <Button variant="default" size="sm"
+                                type="button"
+                                className="kr-kuku-floating-ctl"
+                                onClick={() => onStartTarget(activeHost.host_id, activeTarget.id)}
+                              >
+                                {t("stage.startNowBtn")}
+                              </Button>
+                            )}
+                            {onOpenEndpointSwitchForHost && activeHost?.host_id && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                type="button"
+                                className="kr-kuku-floating-ctl"
+                                onClick={() => onOpenEndpointSwitchForHost(activeHost.host_id)}
+                              >
+                                {t("endpointSwitch.switchRouteBtn")}
+                              </Button>
+                            )}
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              type="button"
+                              className="kr-kuku-floating-ctl"
+                              onClick={() => (onDisconnectSession ?? onBackToDevices)()}
+                            >
+                              {onDisconnectSession
+                                ? t("stage.disconnectAndBackBtn")
+                                : t("stage.backToDevicesShort")}
+                            </Button>
+                          </div>
                         )}
 
                         {!isStopped && (streamStale || showZeroFrameDiagHint) && !isHandoffHolding && (
@@ -6868,6 +6897,32 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             >
                               {t("stage.reconnectBtn")}
                             </Button>
+                            {(zeroFrameSlowHint || showZeroFrameDiagHint) &&
+                              onOpenEndpointSwitchForHost &&
+                              activeHost?.host_id && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  type="button"
+                                  className="kr-kuku-floating-ctl"
+                                  onClick={() => onOpenEndpointSwitchForHost(activeHost.host_id)}
+                                >
+                                  {t("endpointSwitch.switchRouteBtn")}
+                                </Button>
+                              )}
+                            {(zeroFrameSlowHint || showZeroFrameDiagHint || streamStale) && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                type="button"
+                                className="kr-kuku-floating-ctl"
+                                onClick={() => (onDisconnectSession ?? onBackToDevices)()}
+                              >
+                                {onDisconnectSession
+                                  ? t("stage.disconnectAndBackBtn")
+                                  : t("stage.backToDevicesShort")}
+                              </Button>
+                            )}
                           </div>
                         )}
                       </Card>
@@ -7016,7 +7071,18 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         </>
                       ) : (
                         <>
-                          <h2 className="text-base font-semibold">{t("kuku.reconnectExhaustedTitle")}</h2>
+                          <h2 className="text-base font-semibold">
+                            {reconnectStatus.zeroFrameExhausted
+                              ? t("kuku.reconnectZeroFrameExhaustedTitle")
+                              : t("kuku.reconnectExhaustedTitle")}
+                          </h2>
+                          {reconnectStatus.zeroFrameExhausted && (
+                            <p className="max-w-xs text-center text-xs leading-relaxed text-muted-foreground">
+                              {t("kuku.reconnectZeroFrameExhaustedDesc", {
+                                max: reconnectStatus.maxAttempts,
+                              })}
+                            </p>
+                          )}
                           <div className="flex flex-wrap items-center justify-center gap-2">
                             <Button type="button" onClick={() => onRetryReconnectNow?.()}>
                               {t("kuku.reconnectRetryBtn")}
@@ -8875,7 +8941,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
             </ol>
             <p role="status" className="text-xs text-muted-foreground">{t("stage.fastConnectingHint")}</p>
             <div className="flex flex-wrap items-center justify-center gap-2">
-              {pendingSlowHint && onOpenEndpointSwitchForPending && (
+              {pendingSlowHint && Boolean(pendingConnect.hostId) && onOpenEndpointSwitchForPending && (
                 <Button
                   type="button"
                   variant="secondary"

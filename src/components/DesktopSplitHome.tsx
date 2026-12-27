@@ -218,6 +218,7 @@ export interface DesktopSplitHomeProps {
     dest: "window" | "wall" | "transfer" | "terminal" | "none";
   } | null;
   onCancelPendingConnect?: () => void;
+  onOpenEndpointSwitchForPending?: () => void;
   onRemoveBookmark?: (hostId: string, addr: string, label: string) => void;
   onRemoveCloudDevice?: (deviceId: string, lanAddrs: string[], displayName: string) => void;
   onUpdateHostEndpoints?: (
@@ -425,6 +426,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onShowToast,
     pendingConnect = null,
     onCancelPendingConnect,
+    onOpenEndpointSwitchForPending,
     onRemoveCloudDevice,
     onUpdateHostEndpoints,
     hasWirelessSecondDisplayTarget = false,
@@ -493,6 +495,29 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const apkPickerRef = useRef<HTMLInputElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const [nowTickMs, setNowTickMs] = useState(() => Date.now());
+  const [pendingSlowHint, setPendingSlowHint] = useState(false);
+  const [pendingElapsedSec, setPendingElapsedSec] = useState(0);
+
+  useEffect(() => {
+    if (!pendingConnect || pendingConnect.dest !== "window") {
+      setPendingSlowHint(false);
+      setPendingElapsedSec(0);
+      return;
+    }
+    setPendingSlowHint(false);
+    setPendingElapsedSec(0);
+    const startedAt = Date.now();
+    const slowTimer = window.setTimeout(() => {
+      setPendingSlowHint(true);
+    }, 3200);
+    const tickTimer = window.setInterval(() => {
+      setPendingElapsedSec(Math.max(1, Math.floor((Date.now() - startedAt) / 1000)));
+    }, 1000);
+    return () => {
+      window.clearTimeout(slowTimer);
+      window.clearInterval(tickTimer);
+    };
+  }, [pendingConnect?.dest, pendingConnect?.hostId, pendingConnect?.label]);
 
   useEffect(() => {
     setEndpointDraft("");
@@ -3168,7 +3193,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             bottom: 20,
             right: 20,
             zIndex: 80,
-            width: 320,
+            width: 340,
             padding: "14px 16px",
             borderRadius: 14,
             background: "var(--bg-elevated)",
@@ -3195,6 +3220,11 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               </div>
               <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2 }}>
                 {t("stage.fastConnectingHint")}
+                {pendingElapsedSec > 0 && (
+                  <span className="tabular-nums" style={{ marginLeft: 6, opacity: 0.8 }}>
+                    {pendingElapsedSec}s
+                  </span>
+                )}
               </div>
             </div>
             {onCancelPendingConnect && (
@@ -3208,6 +3238,20 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               </Button>
             )}
           </div>
+          {pendingSlowHint && pendingConnect.hostId && onOpenEndpointSwitchForPending && (
+            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <Button
+                variant="secondary"
+                size="sm"
+                type="button"
+                className="kr-btn"
+                style={{ height: 28, padding: "0 10px", fontSize: 11.5 }}
+                onClick={onOpenEndpointSwitchForPending}
+              >
+                {t("endpointSwitch.slowConnectSwitchBtn")}
+              </Button>
+            </div>
+          )}
           <div className="kr-stage-progress-track" style={{ width: "100%" }}>
             <div className="kr-stage-progress-fill" />
           </div>

@@ -3941,6 +3941,7 @@ fn run_gui_app() {
             commands::reset_host_trust,
             commands::scan_lan_hosts,
             commands::connect_remote_host,
+            commands::cancel_pending_direct_connect,
             commands::disconnect_remote_host,
             commands::list_connected_hosts,
             commands::refresh_host_targets,

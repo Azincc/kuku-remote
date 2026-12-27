@@ -2291,6 +2291,8 @@ fn lan_peer_matches_hostname(peer: &kuku_remote::DiscoveredPeer, bare_hostname: 
 fn should_skip_hostname_fallback_on_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     err.contains("HOST_KEY_CHANGED")
+        || err.contains(DIRECT_CONNECT_CANCELLED_ERR)
+        || err.contains("REMOTE_RPC_TIMED_OUT")
         || lower.contains("kicked_by_host_user")
         || lower.contains("self_connection_forbidden")
         || lower.contains("circular_control_forbidden")
@@ -2301,6 +2303,234 @@ fn should_skip_hostname_fallback_on_error(err: &str) -> bool {
         || err.contains("拒绝了")
         || err.contains("已取消")
         || err.contains("锁定")
+}
+
+const DIRECT_CONNECT_CANCELLED_ERR: &str = "CONNECT_CANCELLED";
+const DIRECT_DIAL_WALL_BUDGET_MANUAL: std::time::Duration = std::time::Duration::from_secs(40);
+const DIRECT_DIAL_WALL_BUDGET_AUTO: std::time::Duration = std::time::Duration::from_secs(15);
+
+struct PendingDirectConnectEntry {
+    generation_id: u64,
+    lock_key: String,
+    normalized_addr: String,
+    host_id: Option<String>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+}
+
+static NEXT_DIRECT_CONNECT_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+static PENDING_DIRECT_CONNECTS: std::sync::LazyLock<
+    std::sync::Mutex<Vec<PendingDirectConnectEntry>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+struct PendingDirectConnectGuard {
+    generation_id: u64,
+}
+
+impl Drop for PendingDirectConnectGuard {
+    fn drop(&mut self) {
+        if let Ok(mut entries) = PENDING_DIRECT_CONNECTS.lock() {
+            entries.retain(|e| e.generation_id != self.generation_id && !e.cancel_tx.is_closed());
+        }
+    }
+}
+
+fn normalize_direct_connect_addr(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let stripped = if trimmed.len() >= 6
+        && (trimmed[..6].eq_ignore_ascii_case("udp://")
+            || trimmed[..6].eq_ignore_ascii_case("tcp://"))
+    {
+        &trimmed[6..]
+    } else {
+        trimmed
+    };
+    format_host_port(stripped, kuku_proto::DEFAULT_KRP_PORT).to_ascii_lowercase()
+}
+
+fn register_pending_direct_connect(
+    lock_key: &str,
+    clean_addr: &str,
+    host_id: Option<&str>,
+    supersede_existing: bool,
+) -> (PendingDirectConnectGuard, tokio::sync::watch::Receiver<bool>) {
+    let generation_id =
+        NEXT_DIRECT_CONNECT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let norm_lock_key = lock_key.trim().to_owned();
+    let norm_addr = normalize_direct_connect_addr(clean_addr);
+    let norm_host_id = host_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+    if let Ok(mut entries) = PENDING_DIRECT_CONNECTS.lock() {
+        entries.retain(|e| !e.cancel_tx.is_closed());
+        if supersede_existing {
+            let mut cancelled_count = 0usize;
+            for entry in entries.iter() {
+                let matches_lock = !norm_lock_key.is_empty()
+                    && entry.lock_key.eq_ignore_ascii_case(&norm_lock_key);
+                let matches_addr = !norm_addr.is_empty()
+                    && entry.normalized_addr.eq_ignore_ascii_case(&norm_addr);
+                let matches_hid = norm_host_id.as_deref().is_some_and(|hid| {
+                    entry.lock_key.eq_ignore_ascii_case(hid)
+                        || entry
+                            .host_id
+                            .as_deref()
+                            .is_some_and(|eh| eh.eq_ignore_ascii_case(hid))
+                });
+                if matches_lock || matches_addr || matches_hid {
+                    if !*entry.cancel_tx.borrow() {
+                        cancelled_count += 1;
+                    }
+                    let _ = entry.cancel_tx.send(true);
+                }
+            }
+            if cancelled_count > 0 {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "net.connect",
+                    &format!(
+                        "connect_remote_host superseded {cancelled_count} in-flight direct connect(s) lock_key={norm_lock_key} addr={norm_addr}"
+                    ),
+                );
+            }
+        }
+        entries.push(PendingDirectConnectEntry {
+            generation_id,
+            lock_key: norm_lock_key,
+            normalized_addr: norm_addr,
+            host_id: norm_host_id,
+            cancel_tx,
+        });
+    }
+
+    (PendingDirectConnectGuard { generation_id }, cancel_rx)
+}
+
+fn signal_cancel_pending_direct_connect(host_id: Option<&str>, addr: Option<&str>) -> bool {
+    let hid_needle = host_id.map(str::trim).filter(|s| !s.is_empty());
+    let addr_needle = addr
+        .map(normalize_direct_connect_addr)
+        .filter(|s| !s.is_empty());
+    let cancel_all = hid_needle.is_none() && addr_needle.is_none();
+
+    let mut cancelled = 0usize;
+    if let Ok(mut entries) = PENDING_DIRECT_CONNECTS.lock() {
+        entries.retain(|e| !e.cancel_tx.is_closed());
+        for entry in entries.iter() {
+            let matched = if cancel_all {
+                true
+            } else {
+                let hid_match = hid_needle.is_some_and(|hid| {
+                    entry.lock_key.eq_ignore_ascii_case(hid)
+                        || entry
+                            .host_id
+                            .as_deref()
+                            .is_some_and(|eh| eh.eq_ignore_ascii_case(hid))
+                });
+                let addr_match = addr_needle.as_deref().is_some_and(|a| {
+                    entry.normalized_addr.eq_ignore_ascii_case(a)
+                        || normalize_direct_connect_addr(&entry.lock_key).eq_ignore_ascii_case(a)
+                });
+                hid_match || addr_match
+            };
+            if matched {
+                if !*entry.cancel_tx.borrow() {
+                    cancelled += 1;
+                }
+                let _ = entry.cancel_tx.send(true);
+            }
+        }
+    }
+    if cancelled > 0 {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "net.connect",
+            &format!(
+                "cancel_pending_direct_connect signalled {cancelled} pending connect(s) host_id={hid_needle:?} addr={addr_needle:?}"
+            ),
+        );
+    }
+    cancelled > 0
+}
+
+async fn wait_direct_connect_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    if rx.wait_for(|&cancelled| cancelled).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Classifies direct-dial failure progress so fallback attempts cannot clobber a higher-progress
+/// error from an earlier candidate (4 = auth/PIN/TOTP/approval/version/cancel, 3 = post-connect
+/// KRP/E2EE handshake or `REMOTE_RPC_TIMED_OUT`, 2 = TLS/WebSocket upgrade, 1 = raw TCP timeout/refused).
+fn direct_dial_error_priority(err: &str) -> u8 {
+    let lower = err.to_ascii_lowercase();
+    if err.contains(DIRECT_CONNECT_CANCELLED_ERR)
+        || is_terminal_or_auth_connect_error(err)
+        || lower.contains("protocol_version")
+        || lower.contains("version_mismatch")
+        || lower.contains("incompatible_version")
+        || lower.contains("unsupported_version")
+        || err.contains("版本不兼容")
+        || err.contains("版本过低")
+    {
+        return 4;
+    }
+    if err.contains("REMOTE_RPC_TIMED_OUT")
+        || err.contains("E2EE_REQUIRED")
+        || lower.contains("e2ee handshake")
+        || lower.contains("krp handshake")
+        || lower.contains("encrypted handshake")
+        || lower.contains("handshake send error")
+        || lower.contains("krp handoff connect timed out")
+    {
+        return 3;
+    }
+    if lower.contains("websocket")
+        || lower.contains("ws upgrade")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("tungstenite")
+        || lower.contains("http")
+        || lower.contains("connection closed during")
+    {
+        return 2;
+    }
+    1
+}
+
+/// Preserves the highest-progress direct-dial error across multi-candidate attempts; on equal
+/// priority, retains the earlier (primary) candidate's error.
+fn merge_direct_dial_error(last_err: &mut Option<String>, candidate_err: String) {
+    match last_err {
+        None => *last_err = Some(candidate_err),
+        Some(prev) => {
+            if direct_dial_error_priority(&candidate_err) > direct_dial_error_priority(prev) {
+                *last_err = Some(candidate_err);
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn cancel_pending_direct_connect(
+    host_id: Option<String>,
+    addr: Option<String>,
+) -> Result<bool, String> {
+    Ok(signal_cancel_pending_direct_connect(
+        host_id.as_deref(),
+        addr.as_deref(),
+    ))
 }
 
 #[tauri::command]
@@ -2427,6 +2657,7 @@ async fn connect_remote_host_inner(
     }
     let clean_addr = format_host_port(&addr, kuku_proto::DEFAULT_KRP_PORT);
     let is_auto = auto_reconnect.unwrap_or(!remember);
+    let is_explicit_auto = auto_reconnect == Some(true);
     let (known_hid_for_addr, lock_key) = resolve_connect_lock_key_for_addr(&state, &clean_addr);
     kuku_remote_backend::ops::ensure_not_circular_control_target(&state, &clean_addr)?;
     if let Some(ref hid) = known_hid_for_addr {
@@ -2441,8 +2672,23 @@ async fn connect_remote_host_inner(
     } else if let Some(ref hid) = known_hid_for_addr {
         state.clear_recently_kicked_host(hid);
     }
+    let (_pending_connect_guard, mut cancel_rx) = register_pending_direct_connect(
+        &lock_key,
+        &clean_addr,
+        known_hid_for_addr.as_deref(),
+        !is_explicit_auto,
+    );
     let connect_lock = state.connect_lock_for(&lock_key);
-    let _connect_guard = connect_lock.lock().await;
+    let _connect_guard = tokio::select! {
+        biased;
+        _ = wait_direct_connect_cancelled(&mut cancel_rx) => {
+            return Err(DIRECT_CONNECT_CANCELLED_ERR.to_owned());
+        }
+        guard = connect_lock.lock() => guard,
+    };
+    if *cancel_rx.borrow() {
+        return Err(DIRECT_CONNECT_CANCELLED_ERR.to_owned());
+    }
     if is_auto
         && let Some(ref hid) = known_hid_for_addr
         && let Some(reason) = state.active_kicked_host_reason(hid)
@@ -2585,15 +2831,21 @@ async fn connect_remote_host_inner(
     let local_client_name = crate::resolve_local_device_name(&state.data_dir);
     let mut effective_addr = clean_addr.clone();
     let expected_hid = known_hid_for_addr.clone().unwrap_or_default();
-    let mut connect_res = if ordered_candidates.len() <= 1
-        && !(is_auto && can_smart_connect_fallback)
-    {
+    let dial_wall_budget = if is_explicit_auto {
+        DIRECT_DIAL_WALL_BUDGET_AUTO
+    } else {
+        DIRECT_DIAL_WALL_BUDGET_MANUAL
+    };
+    let dial_deadline = tokio::time::Instant::now() + dial_wall_budget;
+    let mut connect_res = if *cancel_rx.borrow() {
+        Err(DIRECT_CONNECT_CANCELLED_ERR.to_owned())
+    } else if ordered_candidates.len() <= 1 && !(is_auto && can_smart_connect_fallback) {
         let single_target = ordered_candidates
             .first()
             .cloned()
             .unwrap_or_else(|| clean_addr.clone());
         effective_addr = single_target.clone();
-        kuku_remote::cloud::with_expected_target_host_id(
+        let single_fut = kuku_remote::cloud::with_expected_target_host_id(
             expected_hid.as_str(),
             kuku_remote::with_auto_reconnect_connect(
                 is_auto,
@@ -2606,8 +2858,20 @@ async fn connect_remote_host_inner(
                     uid_opt.clone(),
                 ),
             ),
-        )
-        .await
+        );
+        tokio::select! {
+            biased;
+            _ = wait_direct_connect_cancelled(&mut cancel_rx) => {
+                Err(DIRECT_CONNECT_CANCELLED_ERR.to_owned())
+            }
+            _ = tokio::time::sleep_until(dial_deadline) => {
+                Err(format!(
+                    "direct connection timed out after {}s",
+                    dial_wall_budget.as_secs()
+                ))
+            }
+            res = single_fut => res,
+        }
     } else {
         // Staggered lightweight TCP reachability pre-ordering (sends 0 Hello frames -> no double
         // AuthPending/PIN count or leaked KrpRemoteClient sessions).
@@ -2628,11 +2892,7 @@ async fn connect_remote_host_inner(
             Box::new(tier1_lan.iter().chain(tier2_other.iter()))
         };
         for addr_s in probe_pool {
-            let lower = addr_s.to_ascii_lowercase();
-            if lower.starts_with("udp://")
-                || lower.starts_with("ws://")
-                || lower.starts_with("wss://")
-            {
+            if is_non_tcp_direct_scheme(addr_s) {
                 continue;
             }
             let delay = if auto_fast_fallback || tier1_lan.contains(addr_s) {
@@ -2643,6 +2903,7 @@ async fn connect_remote_host_inner(
             tcp_probe_addrs.push((addr_s.clone(), delay));
         }
         let ran_tcp_probe = !tcp_probe_addrs.is_empty();
+        let mut cancelled_during_probe = false;
         if ran_tcp_probe {
             let per_sock_timeout_ms = if auto_fast_fallback { 700 } else { 2400 };
             let overall_timeout_ms = if auto_fast_fallback {
@@ -2672,16 +2933,23 @@ async fn connect_remote_host_inner(
                 }));
             }
             drop(tx_p);
-            if let Ok(Some(first_tcp)) = tokio::time::timeout(
+            let probe_wait = tokio::time::timeout(
                 std::time::Duration::from_millis(overall_timeout_ms),
                 rx_p.recv(),
-            )
-            .await
-            {
-                dial_order.push(first_tcp);
-                while let Ok(more) = rx_p.try_recv() {
-                    if !dial_order.iter().any(|d| d.eq_ignore_ascii_case(&more)) {
-                        dial_order.push(more);
+            );
+            tokio::select! {
+                biased;
+                _ = wait_direct_connect_cancelled(&mut cancel_rx) => {
+                    cancelled_during_probe = true;
+                }
+                res = probe_wait => {
+                    if let Ok(Some(first_tcp)) = res {
+                        dial_order.push(first_tcp);
+                        while let Ok(more) = rx_p.try_recv() {
+                            if !dial_order.iter().any(|d| d.eq_ignore_ascii_case(&more)) {
+                                dial_order.push(more);
+                            }
+                        }
                     }
                 }
             }
@@ -2689,106 +2957,146 @@ async fn connect_remote_host_inner(
                 h.abort();
             }
         }
-        let has_tier1_non_tcp = tier1_lan.iter().any(|addr_s| {
-            let lower = addr_s.to_ascii_lowercase();
-            lower.starts_with("udp://") || lower.starts_with("ws://") || lower.starts_with("wss://")
-        });
-        let has_unprobed_non_tcp = has_tier1_non_tcp
-            || tier2_other.iter().any(|addr_s| {
-                let lower = addr_s.to_ascii_lowercase();
-                lower.starts_with("udp://") || lower.starts_with("ws://") || lower.starts_with("wss://")
-            });
-        let skip_failed_redial = (auto_fast_fallback
-            && dial_order.is_empty()
-            && (ran_tcp_probe || !has_tier1_non_tcp))
-            || (ran_tcp_probe
-                && dial_order.is_empty()
-                && can_smart_connect_fallback
-                && (auto_fast_fallback || !has_unprobed_non_tcp));
-        if skip_failed_redial {
-            let reason = if ran_tcp_probe {
-                "TCP pre-probe found 0 reachable candidates"
-            } else {
-                "ran_tcp_probe=false (0 matching LAN candidates)"
-            };
-            kuku_proto::record_diag(
-                kuku_proto::DiagLevel::Info,
-                "net.connect",
-                &format!(
-                    "connect_remote_host {reason} (is_auto={is_auto}); skipping dead redial for smart_connect addr={clean_addr}"
-                ),
-            );
+        if cancelled_during_probe || *cancel_rx.borrow() {
+            Err(DIRECT_CONNECT_CANCELLED_ERR.to_owned())
         } else {
-            dial_order = finalize_direct_dial_order(
-                dial_order,
-                tier1_lan,
-                tier2_other,
-                auto_fast_fallback,
-                ran_tcp_probe,
-                has_unprobed_non_tcp,
-            );
-        }
-
-        let mut last_err: Option<String> = None;
-        let mut winner: Option<(String, Arc<KrpRemoteClient>)> = None;
-        for (idx, addr_s) in dial_order.iter().enumerate() {
-            let has_more = idx + 1 < dial_order.len();
-            match kuku_remote::cloud::with_expected_target_host_id(
-                expected_hid.as_str(),
-                kuku_remote::with_auto_reconnect_connect(
-                    is_auto,
-                    KrpRemoteClient::connect_with_account(
-                        addr_s,
-                        &local_client_name,
-                        current_os_label(),
-                        clean_pin.clone(),
-                        token_opt.clone(),
-                        uid_opt.clone(),
+            let has_tier1_non_tcp = tier1_lan.iter().any(|addr_s| is_non_tcp_direct_scheme(addr_s));
+            let has_unprobed_non_tcp = has_tier1_non_tcp
+                || tier2_other
+                    .iter()
+                    .any(|addr_s| is_non_tcp_direct_scheme(addr_s));
+            let skip_failed_redial = (auto_fast_fallback
+                && dial_order.is_empty()
+                && (ran_tcp_probe || !has_tier1_non_tcp))
+                || (ran_tcp_probe
+                    && dial_order.is_empty()
+                    && can_smart_connect_fallback
+                    && (auto_fast_fallback || !has_unprobed_non_tcp));
+            if skip_failed_redial {
+                let reason = if ran_tcp_probe {
+                    "TCP pre-probe found 0 reachable candidates"
+                } else {
+                    "ran_tcp_probe=false (0 matching LAN candidates)"
+                };
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "net.connect",
+                    &format!(
+                        "connect_remote_host {reason} (is_auto={is_auto}); skipping dead redial for smart_connect addr={clean_addr}"
                     ),
-                ),
-            )
-            .await
-            {
-                Ok(c) => {
-                    winner = Some((addr_s.clone(), c));
+                );
+            } else {
+                dial_order = finalize_direct_dial_order(
+                    dial_order,
+                    tier1_lan,
+                    tier2_other,
+                    auto_fast_fallback,
+                    ran_tcp_probe,
+                    has_unprobed_non_tcp,
+                );
+            }
+
+            let mut last_err: Option<String> = None;
+            let mut winner: Option<(String, Arc<KrpRemoteClient>)> = None;
+            for (idx, addr_s) in dial_order.iter().enumerate() {
+                if *cancel_rx.borrow() {
+                    last_err = Some(DIRECT_CONNECT_CANCELLED_ERR.to_owned());
                     break;
                 }
-                Err(err) => {
-                    let host_mismatch_retry = !expected_hid.is_empty()
-                        && has_more
-                        && (err.contains("HOST_IDENTITY_MISMATCH")
-                            || err.contains("AUTH_HOST_KEY_MISMATCH"));
-                    let stop_now = !host_mismatch_retry
-                        && (is_peer_connect_auth_error(&err)
-                            || err.contains("pin_or_token_required")
-                            || err.contains("HOST_IDENTITY_MISMATCH")
-                            || err.contains("AUTH_HOST_KEY_MISMATCH")
-                            || err.contains("self_connection_forbidden")
-                            || err.contains("circular_control_forbidden"));
-                    last_err = Some(err);
-                    if stop_now {
+                if tokio::time::Instant::now() >= dial_deadline {
+                    merge_direct_dial_error(
+                        &mut last_err,
+                        format!(
+                            "direct connection timed out after {}s",
+                            dial_wall_budget.as_secs()
+                        ),
+                    );
+                    break;
+                }
+                let has_more = idx + 1 < dial_order.len();
+                let attempt_fut = kuku_remote::cloud::with_expected_target_host_id(
+                    expected_hid.as_str(),
+                    kuku_remote::with_auto_reconnect_connect(
+                        is_auto,
+                        KrpRemoteClient::connect_with_account(
+                            addr_s,
+                            &local_client_name,
+                            current_os_label(),
+                            clean_pin.clone(),
+                            token_opt.clone(),
+                            uid_opt.clone(),
+                        ),
+                    ),
+                );
+                let attempt_res = tokio::select! {
+                    biased;
+                    _ = wait_direct_connect_cancelled(&mut cancel_rx) => {
+                        last_err = Some(DIRECT_CONNECT_CANCELLED_ERR.to_owned());
                         break;
+                    }
+                    _ = tokio::time::sleep_until(dial_deadline) => {
+                        merge_direct_dial_error(
+                            &mut last_err,
+                            format!(
+                                "direct connection timed out after {}s",
+                                dial_wall_budget.as_secs()
+                            ),
+                        );
+                        break;
+                    }
+                    res = attempt_fut => res,
+                };
+                match attempt_res {
+                    Ok(c) => {
+                        if *cancel_rx.borrow() {
+                            c.disconnect();
+                            last_err = Some(DIRECT_CONNECT_CANCELLED_ERR.to_owned());
+                            break;
+                        }
+                        winner = Some((addr_s.clone(), c));
+                        break;
+                    }
+                    Err(err) => {
+                        let host_mismatch_retry = !expected_hid.is_empty()
+                            && has_more
+                            && (err.contains("HOST_IDENTITY_MISMATCH")
+                                || err.contains("AUTH_HOST_KEY_MISMATCH"));
+                        let stop_now = !host_mismatch_retry
+                            && (is_peer_connect_auth_error(&err)
+                                || err.contains("REMOTE_RPC_TIMED_OUT")
+                                || err.contains(DIRECT_CONNECT_CANCELLED_ERR)
+                                || err.contains("pin_or_token_required")
+                                || err.contains("HOST_IDENTITY_MISMATCH")
+                                || err.contains("AUTH_HOST_KEY_MISMATCH")
+                                || err.contains("self_connection_forbidden")
+                                || err.contains("circular_control_forbidden"));
+                        merge_direct_dial_error(&mut last_err, err);
+                        if stop_now {
+                            break;
+                        }
                     }
                 }
             }
-        }
-        match winner {
-            Some((win_addr, win_cli)) => {
-                effective_addr = win_addr;
-                Ok(win_cli)
+            match winner {
+                Some((win_addr, win_cli)) => {
+                    effective_addr = win_addr;
+                    Ok(win_cli)
+                }
+                None => Err(last_err.unwrap_or_else(|| "direct connection failed".into())),
             }
-            None => Err(last_err.unwrap_or_else(|| "direct connection failed".into())),
         }
     };
     if let Err(ref initial_err) = connect_res
+        && !*cancel_rx.borrow()
         && !should_skip_hostname_fallback_on_error(initial_err)
+        && tokio::time::Instant::now() < dial_deadline
         && let Some((host_part, port)) = extract_non_ip_hostname_and_port(&clean_addr)
     {
         let bare_hostname = strip_local_mdns_suffix(&host_part).to_owned();
         let mut need_beacon_scan = true;
         if !host_part.contains('.') && !bare_hostname.is_empty() {
             let mdns_addr = format!("{bare_hostname}.local:{port}");
-            match kuku_remote::with_auto_reconnect_connect(
+            let mdns_fut = kuku_remote::with_auto_reconnect_connect(
                 is_auto,
                 KrpRemoteClient::connect_with_account(
                     &mdns_addr,
@@ -2798,9 +3106,21 @@ async fn connect_remote_host_inner(
                     token_opt.clone(),
                     uid_opt.clone(),
                 ),
-            )
-            .await
-            {
+            );
+            let mdns_res = tokio::select! {
+                biased;
+                _ = wait_direct_connect_cancelled(&mut cancel_rx) => {
+                    Err(DIRECT_CONNECT_CANCELLED_ERR.to_owned())
+                }
+                _ = tokio::time::sleep_until(dial_deadline) => {
+                    Err(format!(
+                        "direct connection timed out after {}s",
+                        dial_wall_budget.as_secs()
+                    ))
+                }
+                res = mdns_fut => res,
+            };
+            match mdns_res {
                 Ok(c) => {
                     effective_addr = mdns_addr;
                     connect_res = Ok(c);
@@ -2814,39 +3134,61 @@ async fn connect_remote_host_inner(
                 }
             }
         }
-        if need_beacon_scan && !bare_hostname.is_empty() {
+        if need_beacon_scan && !bare_hostname.is_empty() && !*cancel_rx.borrow() {
             let hints = collect_known_lan_unicast_hints(&state);
-            let peers = kuku_remote::discovery::scan_lan_peers_with_hints_excluding_self(
+            let scan_fut = kuku_remote::discovery::scan_lan_peers_with_hints_excluding_self(
                 DEFAULT_DISCOVERY_UDP_PORT,
                 550,
                 &hints,
                 Some(&state.device_id),
-            )
-            .await;
-            kuku_remote_backend::ops::record_discovered_lan_peers(&state, &peers);
-            if let Some(peer) = peers.into_iter().find(|p| {
-                p.beacon.host_id != state.device_id && lan_peer_matches_hostname(p, &bare_hostname)
-            }) {
-                let beacon_addr = format_host_port(&peer.addr, peer.beacon.krp_port);
-                match kuku_remote::with_auto_reconnect_connect(
-                    is_auto,
-                    KrpRemoteClient::connect_with_account(
-                        &beacon_addr,
-                        &local_client_name,
-                        current_os_label(),
-                        clean_pin.clone(),
-                        token_opt,
-                        uid_opt,
-                    ),
-                )
-                .await
-                {
-                    Ok(c) => {
-                        effective_addr = beacon_addr;
-                        connect_res = Ok(c);
-                    }
-                    Err(beacon_err) => {
-                        connect_res = Err(beacon_err);
+            );
+            let peers_opt = tokio::select! {
+                biased;
+                _ = wait_direct_connect_cancelled(&mut cancel_rx) => None,
+                _ = tokio::time::sleep_until(dial_deadline) => None,
+                peers = scan_fut => Some(peers),
+            };
+            if *cancel_rx.borrow() {
+                connect_res = Err(DIRECT_CONNECT_CANCELLED_ERR.to_owned());
+            } else if let Some(peers) = peers_opt {
+                kuku_remote_backend::ops::record_discovered_lan_peers(&state, &peers);
+                if let Some(peer) = peers.into_iter().find(|p| {
+                    p.beacon.host_id != state.device_id
+                        && lan_peer_matches_hostname(p, &bare_hostname)
+                }) {
+                    let beacon_addr = format_host_port(&peer.addr, peer.beacon.krp_port);
+                    let beacon_fut = kuku_remote::with_auto_reconnect_connect(
+                        is_auto,
+                        KrpRemoteClient::connect_with_account(
+                            &beacon_addr,
+                            &local_client_name,
+                            current_os_label(),
+                            clean_pin.clone(),
+                            token_opt,
+                            uid_opt,
+                        ),
+                    );
+                    let beacon_res = tokio::select! {
+                        biased;
+                        _ = wait_direct_connect_cancelled(&mut cancel_rx) => {
+                            Err(DIRECT_CONNECT_CANCELLED_ERR.to_owned())
+                        }
+                        _ = tokio::time::sleep_until(dial_deadline) => {
+                            Err(format!(
+                                "direct connection timed out after {}s",
+                                dial_wall_budget.as_secs()
+                            ))
+                        }
+                        res = beacon_fut => res,
+                    };
+                    match beacon_res {
+                        Ok(c) => {
+                            effective_addr = beacon_addr;
+                            connect_res = Ok(c);
+                        }
+                        Err(beacon_err) => {
+                            connect_res = Err(beacon_err);
+                        }
                     }
                 }
             }
@@ -2856,7 +3198,19 @@ async fn connect_remote_host_inner(
         kuku_remote::zeroize_string(raw_pin);
     }
     let client = match connect_res {
-        Ok(c) => c,
+        Ok(c) => {
+            if *cancel_rx.borrow() {
+                c.disconnect();
+                if let Some(mut p) = clean_pin {
+                    kuku_remote::zeroize_string(&mut p);
+                }
+                if let Some((_, ref mut bm_pin)) = auto_filled_from_bm {
+                    kuku_remote::zeroize_string(bm_pin);
+                }
+                return Err(DIRECT_CONNECT_CANCELLED_ERR.to_owned());
+            }
+            c
+        }
         Err(err) => {
             if err.to_ascii_lowercase().contains("invalid_pin_or_token") {
                 if let Some((ref bm_hid, ref used_bm_pin)) = auto_filled_from_bm {
@@ -2864,6 +3218,8 @@ async fn connect_remote_host_inner(
                 }
             } else {
                 let can_smart_connect_fallback = has_smart_connect_route
+                    && !*cancel_rx.borrow()
+                    && !err.contains(DIRECT_CONNECT_CANCELLED_ERR)
                     && !is_peer_connect_auth_error(&err)
                     && !err.contains("pin_or_token_required")
                     && !err.contains("HOST_IDENTITY_MISMATCH")
@@ -2917,6 +3273,7 @@ async fn connect_remote_host_inner(
                         } else {
                             clean_pin
                         };
+                        drop(_pending_connect_guard);
                         drop(_connect_guard);
                         let target_trimmed = peer_target.trim();
                         let target_code = if is_host_device_id(target_trimmed) {
@@ -3159,6 +3516,7 @@ pub async fn disconnect_remote_host(
         );
     }
     state.record_recently_kicked_host(&host_id, "本地用户已主动断开本次远程连接");
+    signal_cancel_pending_direct_connect(Some(&host_id), None);
     state.clear_all_streams_for_host(&host_id);
     state.clear_silent_upgrade_backoff(&host_id);
     state.clear_handoff_grace(&host_id);
@@ -4459,6 +4817,14 @@ fn is_private_lan_endpoint_str(addr: &str) -> bool {
 
 // Moved NIC hash helpers re-exported from `kuku_remote_backend::ops`.
 
+const MAX_TIER1_LAN_FALLBACK_AFTER_PROBE: usize = 2;
+const MAX_TIER2_OTHER_FALLBACK: usize = 2;
+
+fn is_non_tcp_direct_scheme(addr: &str) -> bool {
+    let lower = addr.to_ascii_lowercase();
+    lower.starts_with("udp://") || lower.starts_with("ws://") || lower.starts_with("wss://")
+}
+
 fn finalize_direct_dial_order(
     mut dial_order: Vec<String>,
     tier1_lan: Vec<String>,
@@ -4467,27 +4833,72 @@ fn finalize_direct_dial_order(
     ran_tcp_probe: bool,
     has_unprobed_non_tcp: bool,
 ) -> Vec<String> {
-    if ran_tcp_probe && dial_order.is_empty() && has_unprobed_non_tcp {
-        for c in tier1_lan.into_iter().chain(tier2_other) {
-            let lower = c.to_ascii_lowercase();
-            if (lower.starts_with("udp://")
-                || lower.starts_with("ws://")
-                || lower.starts_with("wss://"))
+    if ran_tcp_probe && !dial_order.is_empty() {
+        // At least one candidate passed the TCP pre-probe: keep up to 2 extra LAN fallbacks
+        // (guards against transient ARP misses), and never blindly append TCP-failed `tier2_other`
+        // candidates (stale ISP IPv6 / old WAN addresses).
+        let mut added_lan = 0usize;
+        for c in tier1_lan {
+            if added_lan >= MAX_TIER1_LAN_FALLBACK_AFTER_PROBE {
+                break;
+            }
+            if !dial_order.iter().any(|d| d.eq_ignore_ascii_case(&c)) {
+                dial_order.push(c);
+                added_lan += 1;
+            }
+        }
+        if !auto_fast_fallback && has_unprobed_non_tcp {
+            let mut added_t2 = 0usize;
+            for c in tier2_other {
+                if added_t2 >= MAX_TIER2_OTHER_FALLBACK {
+                    break;
+                }
+                if is_non_tcp_direct_scheme(&c)
+                    && !dial_order.iter().any(|d| d.eq_ignore_ascii_case(&c))
+                {
+                    dial_order.push(c);
+                    added_t2 += 1;
+                }
+            }
+        }
+    } else if ran_tcp_probe && dial_order.is_empty() && has_unprobed_non_tcp {
+        for c in tier1_lan {
+            if is_non_tcp_direct_scheme(&c)
                 && !dial_order.iter().any(|d| d.eq_ignore_ascii_case(&c))
             {
                 dial_order.push(c);
             }
         }
-    } else if auto_fast_fallback && !dial_order.is_empty() {
+        if !auto_fast_fallback {
+            let mut added_t2 = 0usize;
+            for c in tier2_other {
+                if added_t2 >= MAX_TIER2_OTHER_FALLBACK {
+                    break;
+                }
+                if is_non_tcp_direct_scheme(&c)
+                    && !dial_order.iter().any(|d| d.eq_ignore_ascii_case(&c))
+                {
+                    dial_order.push(c);
+                    added_t2 += 1;
+                }
+            }
+        }
+    } else {
         for c in tier1_lan {
             if !dial_order.iter().any(|d| d.eq_ignore_ascii_case(&c)) {
                 dial_order.push(c);
             }
         }
-    } else {
-        for c in tier1_lan.into_iter().chain(tier2_other) {
-            if !dial_order.iter().any(|d| d.eq_ignore_ascii_case(&c)) {
-                dial_order.push(c);
+        if !auto_fast_fallback {
+            let mut added_t2 = 0usize;
+            for c in tier2_other {
+                if added_t2 >= MAX_TIER2_OTHER_FALLBACK {
+                    break;
+                }
+                if !dial_order.iter().any(|d| d.eq_ignore_ascii_case(&c)) {
+                    dial_order.push(c);
+                    added_t2 += 1;
+                }
             }
         }
     }
@@ -17023,7 +17434,8 @@ mod cross_window_stage_pointer_tests {
             ]
         );
 
-        // Non-auto_fast_fallback keeps tier2_other behind tier1_lan.
+        // Even for manual connects, TCP-failed tier2_other entries are NOT blindly appended
+        // once a candidate already passed the TCP pre-probe.
         let out_manual = finalize_direct_dial_order(
             vec!["192.168.1.10:17582".to_owned()],
             vec!["192.168.1.10:17582".to_owned()],
@@ -17032,13 +17444,175 @@ mod cross_window_stage_pointer_tests {
             true,
             false,
         );
-        assert_eq!(
-            out_manual,
+        assert_eq!(out_manual, vec!["192.168.1.10:17582".to_owned()]);
+    }
+
+    #[test]
+    fn finalize_direct_dial_order_skips_stale_ipv6_and_caps_fallbacks() {
+        // When TCP pre-probe succeeded on LAN, stale ISP IPv6 in tier2_other is excluded and
+        // extra unprobed LAN fallbacks are capped at MAX_TIER1_LAN_FALLBACK_AFTER_PROBE (2).
+        let out_probed = finalize_direct_dial_order(
+            vec!["192.168.1.10:17582".to_owned()],
             vec![
                 "192.168.1.10:17582".to_owned(),
-                "203.0.113.99:17582".to_owned(),
+                "192.168.1.11:17582".to_owned(),
+                "192.168.1.12:17582".to_owned(),
+                "192.168.1.13:17582".to_owned(),
+            ],
+            vec![
+                "[2409:8a70::1]:17582".to_owned(),
+                "[2409:8a70::2]:17582".to_owned(),
+            ],
+            false,
+            true,
+            false,
+        );
+        assert_eq!(
+            out_probed,
+            vec![
+                "192.168.1.10:17582".to_owned(),
+                "192.168.1.11:17582".to_owned(),
+                "192.168.1.12:17582".to_owned(),
             ]
         );
+        assert!(!out_probed.iter().any(|a| a.contains("2409:8a70")));
+
+        // Even when all TCP pre-probes fail (`probed_ok` empty), stale tier2_other entries are
+        // capped at MAX_TIER2_OTHER_FALLBACK (2) so 12 stale IPv6 entries cannot burn 72s.
+        let stale_ipv6s: Vec<String> = (1..=12)
+            .map(|i| format!("[2409:8a70::{i:x}]:17582"))
+            .collect();
+        let out_all_failed = finalize_direct_dial_order(
+            Vec::new(),
+            vec!["192.168.1.10:17582".to_owned()],
+            stale_ipv6s,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(
+            out_all_failed,
+            vec![
+                "192.168.1.10:17582".to_owned(),
+                "[2409:8a70::1]:17582".to_owned(),
+                "[2409:8a70::2]:17582".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn direct_dial_error_priority_and_preservation_work() {
+        assert_eq!(direct_dial_error_priority("invalid_pin_or_token: bad pin"), 4);
+        assert_eq!(direct_dial_error_priority("manual_approval_rejected"), 4);
+        assert_eq!(direct_dial_error_priority("totp_required"), 4);
+        assert_eq!(direct_dial_error_priority("protocol_version_mismatch"), 4);
+        assert_eq!(direct_dial_error_priority(DIRECT_CONNECT_CANCELLED_ERR), 4);
+
+        assert_eq!(
+            direct_dial_error_priority("REMOTE_RPC_TIMED_OUT: remote host did not respond"),
+            3
+        );
+        assert_eq!(
+            direct_dial_error_priority("E2EE handshake init send error: broken pipe"),
+            3
+        );
+
+        assert_eq!(
+            direct_dial_error_priority("WebSocket upgrade failed: HTTP 502"),
+            2
+        );
+        assert_eq!(
+            direct_dial_error_priority("TLS handshake error: invalid certificate"),
+            2
+        );
+
+        assert_eq!(
+            direct_dial_error_priority("TCP connect timed out after 6s"),
+            1
+        );
+        assert_eq!(direct_dial_error_priority("Connection refused (os error 61)"), 1);
+
+        // Higher-progress error (REMOTE_RPC_TIMED_OUT) must NOT be clobbered by TCP timeout.
+        let mut last_err: Option<String> = None;
+        merge_direct_dial_error(
+            &mut last_err,
+            "REMOTE_RPC_TIMED_OUT: waiting for Welcome".to_owned(),
+        );
+        merge_direct_dial_error(&mut last_err, "TCP connect timed out".to_owned());
+        assert_eq!(
+            last_err.as_deref(),
+            Some("REMOTE_RPC_TIMED_OUT: waiting for Welcome")
+        );
+
+        // Equal priority preserves the primary (first) candidate's error.
+        let mut eq_err: Option<String> = None;
+        merge_direct_dial_error(&mut eq_err, "primary TCP timeout".to_owned());
+        merge_direct_dial_error(&mut eq_err, "fallback Connection refused".to_owned());
+        assert_eq!(eq_err.as_deref(), Some("primary TCP timeout"));
+
+        // Strictly higher priority upgrades last_err.
+        merge_direct_dial_error(&mut eq_err, "WebSocket upgrade failed".to_owned());
+        assert_eq!(eq_err.as_deref(), Some("WebSocket upgrade failed"));
+        merge_direct_dial_error(&mut eq_err, "invalid_pin_or_token".to_owned());
+        assert_eq!(eq_err.as_deref(), Some("invalid_pin_or_token"));
+    }
+
+    #[tokio::test]
+    async fn pending_direct_connect_cancel_and_manual_supersede_abort_immediately() {
+        let host_a = format!("test-cancel-host-a-{}", uuid::Uuid::new_v4());
+        let host_b = format!("test-cancel-host-b-{}", uuid::Uuid::new_v4());
+
+        let (guard_a1, mut rx_a1) = register_pending_direct_connect(
+            &host_a,
+            "192.168.77.10:17582",
+            Some(&host_a),
+            false,
+        );
+        let (_guard_b, rx_b) = register_pending_direct_connect(
+            &host_b,
+            "192.168.77.20:17582",
+            Some(&host_b),
+            false,
+        );
+
+        // Explicit manual connect on the same lock_key supersedes gen 1 immediately.
+        let (_guard_a2, mut rx_a2) = register_pending_direct_connect(
+            &host_a,
+            "192.168.77.10:17582",
+            Some(&host_a),
+            true,
+        );
+        assert!(*rx_a1.borrow(), "prior pending connect must be signalled");
+        assert!(!*rx_a2.borrow(), "new manual connect must remain active");
+        assert!(!*rx_b.borrow(), "unrelated host must remain untouched");
+
+        // Dropping superseded guard_a1 must NOT unregister guard_a2.
+        drop(guard_a1);
+
+        // Cancelling by normalized address (without port) wakes rx_a2 immediately.
+        assert!(
+            cancel_pending_direct_connect(None, Some("192.168.77.10".to_owned()))
+                .await
+                .unwrap()
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            wait_direct_connect_cancelled(&mut rx_a2),
+        )
+        .await
+        .expect("cancel_pending_direct_connect must wake waiter immediately");
+        assert!(*rx_a2.borrow());
+        assert!(!*rx_b.borrow(), "host_b must still be unaffected");
+
+        // Cancelling host_b by host_id works too.
+        assert!(
+            cancel_pending_direct_connect(Some(host_b.clone()), None)
+                .await
+                .unwrap()
+        );
+        assert!(*rx_b.borrow());
+        // Already signalled rx_a1 wait resolves immediately.
+        wait_direct_connect_cancelled(&mut rx_a1).await;
     }
 
     #[test]

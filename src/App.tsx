@@ -2070,7 +2070,64 @@ export default function App() {
   const pendingReconnectRef = useRef<
     Map<string, { hostId: string; addr: string; pin?: string | null; attempts: number; lastTryAt: number }>
   >(new Map());
+  const MAX_CONSECUTIVE_ZERO_FRAME_RECONNECTS = 3;
+  const consecutiveZeroFrameReconnectsRef = useRef<Map<string, number>>(new Map());
+  const activeStandaloneHostIdsRef = useRef<Set<string>>(new Set());
+  const standaloneHostOpenedAtRef = useRef<Map<string, number>>(new Map());
   const [hasPendingReconnect, setHasPendingReconnect] = useState(false);
+
+  const isConnectCancelledError = useCallback((err: unknown): boolean => {
+    return /\bCONNECT_CANCELLED\b|connection_cancelled/i.test(String(err));
+  }, []);
+
+  const markStandaloneVmWindowHost = useCallback((hostId: string) => {
+    if (!hostId) return;
+    activeStandaloneHostIdsRef.current.add(hostId);
+    standaloneHostOpenedAtRef.current.set(hostId, Date.now());
+    pendingReconnectRef.current.delete(hostId);
+    setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+  }, []);
+
+  const unmarkStandaloneVmWindowHost = useCallback((hostId: string) => {
+    if (!hostId) return;
+    standaloneHostOpenedAtRef.current.delete(hostId);
+    activeStandaloneHostIdsRef.current.delete(hostId);
+  }, []);
+
+  const syncOpenStandaloneStageHosts = useCallback(async (): Promise<Set<string>> => {
+    if (
+      windowView.kind !== "main" ||
+      isNativeMobilePlatform() ||
+      isWebControllerRuntime()
+    ) {
+      return activeStandaloneHostIdsRef.current;
+    }
+    const openWins = await remoteApi
+      .listOpenStageWindows()
+      .catch(() => null as StageWindowSummary[] | null);
+    if (openWins === null) {
+      return activeStandaloneHostIdsRef.current;
+    }
+    const next = new Set<string>();
+    for (const win of openWins) {
+      if (win.activeHostId) next.add(win.activeHostId);
+      for (const tb of win.tabs ?? []) {
+        if (tb.hostId) next.add(tb.hostId);
+      }
+    }
+    const now = Date.now();
+    for (const [hid, openedAt] of standaloneHostOpenedAtRef.current.entries()) {
+      if (next.has(hid)) {
+        standaloneHostOpenedAtRef.current.delete(hid);
+      } else if (now - openedAt < 5000) {
+        next.add(hid);
+      } else {
+        standaloneHostOpenedAtRef.current.delete(hid);
+      }
+    }
+    activeStandaloneHostIdsRef.current = next;
+    return next;
+  }, [isNativeMobilePlatform, windowView.kind]);
   const [pendingStageConnect, setPendingStageConnect] = useState<{
     seq: number;
     hostId?: string;
@@ -2406,6 +2463,7 @@ export default function App() {
     attempt: number;
     maxAttempts: number;
     exhausted: boolean;
+    zeroFrameExhausted?: boolean;
   } | null>(null);
   const [stageReconnectTrigger, setStageReconnectTrigger] = useState(0);
   const [handoffHoldState, setHandoffHoldState] = useState<{
@@ -3550,10 +3608,15 @@ export default function App() {
       }
     }
     if (cur?.livePending) {
+      const pending = pendingConnectRef.current;
       void remoteApi.cancelPendingConnectAuth({
         attemptId: cur.livePending.attemptId,
         hostId: cur.livePending.hostId,
       });
+      void remoteApi.cancelPendingDirectConnect(
+        cur.livePending.hostId ?? pending?.hostId ?? null,
+        pending?.addr ?? null
+      );
       if (stageRevealTimerRef.current !== null) {
         window.clearTimeout(stageRevealTimerRef.current);
         stageRevealTimerRef.current = null;
@@ -3704,6 +3767,10 @@ export default function App() {
       return "handled";
     }
     if (pendingStageConnect) {
+      void remoteApi.cancelPendingDirectConnect(
+        pendingStageConnect.hostId ?? null,
+        pendingStageConnect.addr ?? null
+      );
       if (stageRevealTimerRef.current !== null) {
         window.clearTimeout(stageRevealTimerRef.current);
         stageRevealTimerRef.current = null;
@@ -4402,6 +4469,11 @@ export default function App() {
         };
       });
 
+      const openStandaloneHosts = await syncOpenStandaloneStageHosts();
+      for (const hid of openStandaloneHosts) {
+        pendingReconnectRef.current.delete(hid);
+      }
+
       const liveIds = new Set(list.map((h) => h.host_id));
       let queuedAny = false;
       let droppedAnyConnected = false;
@@ -4428,6 +4500,7 @@ export default function App() {
         droppedAnyConnected = true;
         if (
           !stageContextActiveRef.current &&
+          !openStandaloneHosts.has(hostId) &&
           selectedHostIdRef.current === hostId &&
           meta.addr
         ) {
@@ -4482,7 +4555,7 @@ export default function App() {
     } catch {
       // ignore in pure web preview
     }
-  }, [windowView.kind]);
+  }, [syncOpenStandaloneStageHosts, windowView.kind]);
 
   const applyHostTargetsUpdate = useCallback(
     (hostId: string, nextTargets: RemoteTargetSummary[]) => {
@@ -5034,6 +5107,7 @@ export default function App() {
       setPinPromptSubmitting(false);
       setPinInput("");
       manualDisconnectIdsRef.current.delete(view.host_id);
+      consecutiveZeroFrameReconnectsRef.current.delete(view.host_id);
       pendingReconnectRef.current.delete(view.host_id);
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
       const hostTargets = Array.isArray(view.targets) ? view.targets : [];
@@ -5115,6 +5189,7 @@ export default function App() {
             setActiveSection("stage");
           } else {
             setActiveSection((cur) => (cur === "terminal" ? "devices" : cur));
+            markStandaloneVmWindowHost(view.host_id);
             await remoteApi
               .openVmRemoteWindow(
                 view.host_id,
@@ -5127,6 +5202,7 @@ export default function App() {
                 !stageShortcutPrefsRef.current.desktopSeparateStageWindow
               )
               .catch(() => {
+                unmarkStandaloneVmWindowHost(view.host_id);
                 setActiveSection("stage");
               });
           }
@@ -5135,7 +5211,14 @@ export default function App() {
         }
       }
     },
-    [refreshHosts, showToast, t]
+    [
+      isNativeMobilePlatform,
+      markStandaloneVmWindowHost,
+      refreshHosts,
+      showToast,
+      t,
+      unmarkStandaloneVmWindowHost,
+    ]
   );
 
   const clearStageRevealTimer = useCallback(() => {
@@ -5216,6 +5299,7 @@ export default function App() {
 
   const cancelPendingConnect = useCallback(() => {
     triggerHapticSafe("light");
+    const pending = pendingConnectRef.current;
     const cur = pinPromptRef.current;
     if (cur?.livePending) {
       setPinPrompt(null);
@@ -5227,6 +5311,10 @@ export default function App() {
         hostId: cur.livePending.hostId,
       });
     }
+    void remoteApi.cancelPendingDirectConnect(
+      pending?.hostId ?? cur?.livePending?.hostId ?? null,
+      pending?.addr ?? null
+    );
     clearStageRevealTimer();
     inFlightConnectKeyRef.current = null;
     connectSeqRef.current += 1;
@@ -5307,6 +5395,9 @@ export default function App() {
         if (dest === "window" && isNativeMobilePlatform()) {
           setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
         }
+        if (isConnectCancelledError(err)) {
+          return;
+        }
         if (isPinAuthError(err) || isRateLimitedAuthError(err)) {
           savedAddrPinsRef.current.delete(cleanAddr);
           if (normalizedPeer) savedAddrPinsRef.current.delete(normalizedPeer);
@@ -5343,6 +5434,7 @@ export default function App() {
     [
       activateConnectedHost,
       formatConnectError,
+      isConnectCancelledError,
       isPinAuthError,
       isRateLimitedAuthError,
       lookupSavedPinForPeerOrAddr,
@@ -5406,6 +5498,9 @@ export default function App() {
           if (isNativeMobilePlatform()) {
             setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
           }
+          if (isConnectCancelledError(e)) {
+            return;
+          }
           if (isPinAuthError(e) || isRateLimitedAuthError(e)) {
             savedAddrPinsRef.current.delete(cleanPeer);
             savedAddrPinsRef.current.delete(`peer:${cleanPeer}`);
@@ -5443,6 +5538,7 @@ export default function App() {
     },
     [
       activateConnectedHost,
+      isConnectCancelledError,
       isPinAuthError,
       isRateLimitedAuthError,
       lookupSavedPinForPeerOrAddr,
@@ -5506,110 +5602,136 @@ export default function App() {
   // Silently auto-reconnect dropped direct/LAN peers once the VM host comes back online (up to ~2 min).
   useEffect(() => {
     if (isStandaloneSession || windowView.kind !== "main" || !hasPendingReconnect) return;
-    const tryReconnectPending = () => {
-      const now = Date.now();
-      for (const [hostId, entry] of pendingReconnectRef.current.entries()) {
-        if (
-          stageContextActiveRef.current &&
-          retainedStageLatestRef.current?.host.host_id === hostId
-        ) {
-          pendingReconnectRef.current.delete(hostId);
-          setHasPendingReconnect(pendingReconnectRef.current.size > 0);
-          continue;
-        }
-        if (manualDisconnectIdsRef.current.has(hostId) || autoConnectingIdsRef.current.has(hostId)) {
-          continue;
-        }
-        if (entry.attempts >= 24) {
-          pendingReconnectRef.current.delete(hostId);
-          setHasPendingReconnect(pendingReconnectRef.current.size > 0);
-          continue;
-        }
-        if (entry.lastTryAt > 0 && now - entry.lastTryAt < 4500) {
-          continue;
-        }
-        const discoveredMatch = discovered.find((d) => d.beacon.host_id === hostId);
-        const meshMatch = cloudNodesLatestRef.current.find((n) => n.device_id === hostId);
-        const rebootGrace = (rebootExpectedUntilRef.current.get(hostId) ?? 0) > now;
-        if (meshMatch && !meshMatch.online && !discoveredMatch && !rebootGrace && entry.attempts >= 2) {
-          pendingReconnectRef.current.delete(hostId);
-          setHasPendingReconnect(pendingReconnectRef.current.size > 0);
-          continue;
-        }
-        const forceRelayForHost = isForceRelayEnforcedForHost(hostId);
-        const routeOverride = resolveDeviceRouteModeOverrideForConnect(hostId);
-        entry.attempts += 1;
-        entry.lastTryAt = now;
-        autoConnectingIdsRef.current.add(hostId);
-        const reconnectPromise =
-          !forceRelayForHost && discoveredMatch && (!meshMatch || entry.attempts <= 1)
-            ? remoteApi.connectRemoteHost(discoveredMatch.addr, entry.pin ?? null, false, true)
-            : meshMatch
-            ? remoteApi.smartConnectMeshNode(
-                meshMatch,
-                entry.pin ?? null,
-                selectedSelfHostedLatestRef.current || null,
-                selectedOfficialLatestRef.current || null,
-                false,
-                true,
-                false,
-                routeOverride
-              )
-            : !forceRelayForHost &&
-              !entry.addr.startsWith("ws://") &&
-              !entry.addr.startsWith("wss://")
-            ? remoteApi.connectRemoteHost(entry.addr, entry.pin ?? null, false, true)
-            : Promise.reject(new Error("relay_session_expired"));
-        void reconnectPromise
-          .then((reconnected) => {
-            if (manualDisconnectIdsRef.current.has(hostId)) {
-              void remoteApi.disconnectRemoteHost(reconnected.host_id).catch(() => {});
-              return;
-            }
+    let checkingPending = false;
+    let effectDisposed = false;
+    const tryReconnectPending = async () => {
+      if (checkingPending || effectDisposed) return;
+      checkingPending = true;
+      try {
+        const openStandaloneHosts = await syncOpenStandaloneStageHosts();
+        if (effectDisposed) return;
+        const now = Date.now();
+        for (const [hostId, entry] of pendingReconnectRef.current.entries()) {
+          if (
+            (stageContextActiveRef.current &&
+              retainedStageLatestRef.current?.host.host_id === hostId) ||
+            openStandaloneHosts.has(hostId) ||
+            activeStandaloneHostIdsRef.current.has(hostId)
+          ) {
             pendingReconnectRef.current.delete(hostId);
             setHasPendingReconnect(pendingReconnectRef.current.size > 0);
-            return refreshHosts();
-          })
-          .catch((err) => {
-            if (
-              /kicked_by_host_user|agent_shield_paused|manual_rejected|MANUAL_APPROVAL_REJECTED|MANUAL_APPROVAL_TIMEOUT|HOST_UNCONFIGURED_SECURITY|remote_control_disabled|connection_cancelled/i.test(
-                String(err)
-              )
-            ) {
-              manualDisconnectIdsRef.current.add(hostId);
-              pendingReconnectRef.current.delete(hostId);
-              setHasPendingReconnect(pendingReconnectRef.current.size > 0);
-              setRetainedStage(null);
-              setStageReconnectStatus(null);
-              setActiveSection("devices");
-              if (!/connection_cancelled/i.test(String(err))) {
-                showToast(localizeRemoteError(err, t));
+            continue;
+          }
+          if (manualDisconnectIdsRef.current.has(hostId) || autoConnectingIdsRef.current.has(hostId)) {
+            continue;
+          }
+          if (entry.attempts >= 24) {
+            pendingReconnectRef.current.delete(hostId);
+            setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+            continue;
+          }
+          if (entry.lastTryAt > 0 && now - entry.lastTryAt < 4500) {
+            continue;
+          }
+          const discoveredMatch = discovered.find((d) => d.beacon.host_id === hostId);
+          const meshMatch = cloudNodesLatestRef.current.find((n) => n.device_id === hostId);
+          const rebootGrace = (rebootExpectedUntilRef.current.get(hostId) ?? 0) > now;
+          if (meshMatch && !meshMatch.online && !discoveredMatch && !rebootGrace && entry.attempts >= 2) {
+            pendingReconnectRef.current.delete(hostId);
+            setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+            continue;
+          }
+          const forceRelayForHost = isForceRelayEnforcedForHost(hostId);
+          const routeOverride = resolveDeviceRouteModeOverrideForConnect(hostId);
+          entry.attempts += 1;
+          entry.lastTryAt = now;
+          autoConnectingIdsRef.current.add(hostId);
+          const reconnectPromise =
+            !forceRelayForHost && discoveredMatch && (!meshMatch || entry.attempts <= 1)
+              ? remoteApi.connectRemoteHost(discoveredMatch.addr, entry.pin ?? null, false, true)
+              : meshMatch
+              ? remoteApi.smartConnectMeshNode(
+                  meshMatch,
+                  entry.pin ?? null,
+                  selectedSelfHostedLatestRef.current || null,
+                  selectedOfficialLatestRef.current || null,
+                  false,
+                  true,
+                  false,
+                  routeOverride
+                )
+              : !forceRelayForHost &&
+                !entry.addr.startsWith("ws://") &&
+                !entry.addr.startsWith("wss://")
+              ? remoteApi.connectRemoteHost(entry.addr, entry.pin ?? null, false, true)
+              : Promise.reject(new Error("relay_session_expired"));
+          void reconnectPromise
+            .then((reconnected) => {
+              if (manualDisconnectIdsRef.current.has(hostId)) {
+                void remoteApi.disconnectRemoteHost(reconnected.host_id).catch(() => {});
+                return;
               }
-              return;
-            }
-            if (isPinAuthError(err) || isRateLimitedAuthError(err)) {
-              // Never hammer the host in a background loop with an expired/rejected credential!
-              savedAddrPinsRef.current.delete(entry.addr);
               pendingReconnectRef.current.delete(hostId);
               setHasPendingReconnect(pendingReconnectRef.current.size > 0);
-              return;
-            }
-            if (entry.attempts % 2 === 0) {
-              void remoteApi
-                .scanLanHosts(450)
-                .then((d) => setDiscovered((prev) => (isSameJsonArray(prev, d) ? prev : d)))
-                .catch(() => {});
-            }
-          })
-          .finally(() => {
-            autoConnectingIdsRef.current.delete(hostId);
-          });
+              return refreshHosts();
+            })
+            .catch((err) => {
+              if (
+                /kicked_by_host_user|agent_shield_paused|manual_rejected|MANUAL_APPROVAL_REJECTED|MANUAL_APPROVAL_TIMEOUT|HOST_UNCONFIGURED_SECURITY|remote_control_disabled|connection_cancelled/i.test(
+                  String(err)
+                )
+              ) {
+                manualDisconnectIdsRef.current.add(hostId);
+                pendingReconnectRef.current.delete(hostId);
+                setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+                setRetainedStage(null);
+                setStageReconnectStatus(null);
+                setActiveSection("devices");
+                if (!/connection_cancelled/i.test(String(err))) {
+                  showToast(localizeRemoteError(err, t));
+                }
+                return;
+              }
+              if (isPinAuthError(err) || isRateLimitedAuthError(err)) {
+                // Never hammer the host in a background loop with an expired/rejected credential!
+                savedAddrPinsRef.current.delete(entry.addr);
+                pendingReconnectRef.current.delete(hostId);
+                setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+                return;
+              }
+              if (entry.attempts % 2 === 0) {
+                void remoteApi
+                  .scanLanHosts(450)
+                  .then((d) => setDiscovered((prev) => (isSameJsonArray(prev, d) ? prev : d)))
+                  .catch(() => {});
+              }
+            })
+            .finally(() => {
+              autoConnectingIdsRef.current.delete(hostId);
+            });
+        }
+      } finally {
+        checkingPending = false;
       }
     };
-    tryReconnectPending();
-    const timer = window.setInterval(tryReconnectPending, 2000);
-    return () => window.clearInterval(timer);
-  }, [hasPendingReconnect, discovered, isStandaloneSession, refreshHosts, showToast, t, windowView.kind]);
+    void tryReconnectPending();
+    const timer = window.setInterval(() => {
+      void tryReconnectPending();
+    }, 2000);
+    return () => {
+      effectDisposed = true;
+      window.clearInterval(timer);
+    };
+  }, [
+    hasPendingReconnect,
+    discovered,
+    isStandaloneSession,
+    refreshHosts,
+    showToast,
+    syncOpenStandaloneStageHosts,
+    t,
+    windowView.kind,
+  ]);
 
   // Initial bootstrap: lean path for standalone stage (`?view=vm` / `?view=standalone`) & `?view=settings`, full sync for main window.
   useEffect(() => {
@@ -6656,6 +6778,27 @@ export default function App() {
       if (yieldToActiveRelayFailover()) {
         return;
       }
+      const priorZeroFrameReconnects =
+        consecutiveZeroFrameReconnectsRef.current.get(hostId) ?? 0;
+      if (
+        !hasFirstFrameRef.current &&
+        renderedFramesInSessionRef.current === 0 &&
+        priorZeroFrameReconnects >= MAX_CONSECUTIVE_ZERO_FRAME_RECONNECTS
+      ) {
+        logDiag(
+          "warn",
+          "reconnect.zero_frame_cap",
+          `stopping auto-reconnect for ${hostId}: ${priorZeroFrameReconnects} consecutive TCP reconnects delivered 0 frames`
+        );
+        setStageReconnectStatus({
+          active: false,
+          attempt: priorZeroFrameReconnects,
+          maxAttempts: MAX_CONSECUTIVE_ZERO_FRAME_RECONNECTS,
+          exhausted: true,
+          zeroFrameExhausted: true,
+        });
+        return;
+      }
       pendingReconnectRef.current.delete(hostId);
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
       const savedPin =
@@ -7010,6 +7153,16 @@ export default function App() {
             if (manualDisconnectIdsRef.current.has(hostId)) {
               void remoteApi.disconnectRemoteHost(reconnectedView.host_id).catch(() => {});
               return;
+            }
+            if (!hasFirstFrameRef.current && renderedFramesInSessionRef.current === 0) {
+              const nextZeroFrameCount =
+                (consecutiveZeroFrameReconnectsRef.current.get(hostId) ?? 0) + 1;
+              consecutiveZeroFrameReconnectsRef.current.set(hostId, nextZeroFrameCount);
+              logDiag(
+                "warn",
+                "reconnect.zero_frame_count",
+                `TCP reconnected for ${hostId} while still at 0 frames (streak ${nextZeroFrameCount}/${MAX_CONSECUTIVE_ZERO_FRAME_RECONNECTS})`
+              );
             }
             pendingReconnectRef.current.delete(hostId);
             setHasPendingReconnect(pendingReconnectRef.current.size > 0);
@@ -12707,6 +12860,12 @@ export default function App() {
           hostId: activeHostId,
           untilMs: Date.now() + ZERO_FRAME_RELAY_FAILOVER_COOLDOWN_MS,
         };
+        logDiag(
+          "warn",
+          "video.failover",
+          `zero-frame direct_p2p persisted ${Math.round(nowPerf - startedAt)}ms; auto-relay failover unavailable (no cloud login or self-hosted relay)`
+        );
+        showToast(tFuncRef.current("stage.zeroFrameNoRelayAvailableToast"));
         return false;
       }
       logDiag(
@@ -12800,6 +12959,7 @@ export default function App() {
     };
     const notifyFrameAlive = () => {
       renderedFramesInSessionRef.current += 1;
+      consecutiveZeroFrameReconnectsRef.current.delete(activeHostId);
       midSessionStallStreak = 0;
       inputOnlyStallSinceAt = 0;
       clearFirstFrameWatchdog();
@@ -16668,6 +16828,12 @@ export default function App() {
           }
           if (allowOfficialFallback) {
             showToast(localizeRemoteError(err, t));
+          } else {
+            showToast(
+              t("stage.zeroFrameRelayFailoverUnavailableToast", {
+                reason: localizeRemoteError(err, t),
+              })
+            );
           }
           logDiag(
             "warn",
@@ -16753,6 +16919,7 @@ export default function App() {
     ) => {
       const cleanId = deviceId.trim();
       if (!cleanId) return;
+      consecutiveZeroFrameReconnectsRef.current.delete(cleanId);
       const modeLabel =
         nextMode === "force_relay"
           ? t("bento.routeModeForceRelay")
@@ -20160,6 +20327,7 @@ export default function App() {
       return;
     }
     setActiveSection((cur) => (cur === "terminal" ? "devices" : cur));
+    markStandaloneVmWindowHost(hostId);
     void remoteApi
       .openVmRemoteWindow(
         hostId,
@@ -20172,6 +20340,7 @@ export default function App() {
         !stageShortcutPrefsRef.current.desktopSeparateStageWindow
       )
       .catch(() => {
+        unmarkStandaloneVmWindowHost(hostId);
         setActiveSection("stage");
       });
   };
@@ -20227,6 +20396,7 @@ export default function App() {
         zeroFrameRelayFailoverHostRef.current = null;
       }
       manualDisconnectIdsRef.current.add(hostId);
+      consecutiveZeroFrameReconnectsRef.current.delete(hostId);
       knownConnectedRef.current.delete(hostId);
       pendingReconnectRef.current.delete(hostId);
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
@@ -20962,6 +21132,7 @@ export default function App() {
     ) => {
       const cleanId = deviceId.trim();
       if (!cleanId) return;
+      consecutiveZeroFrameReconnectsRef.current.delete(cleanId);
       const shouldPersist = payload.persist !== false;
       const cleanAddr = payload.forceRelay ? null : payload.addr?.trim() || null;
       const prevRouteMode = getDeviceRouteModeOverride(cleanId);
@@ -21211,6 +21382,12 @@ export default function App() {
       showToast(t("errors.agentOnlyModeLocked"));
       return;
     }
+    const connectKey = `mesh:${node.device_id}`;
+    if (!allowOfficialFallback && inFlightConnectKeyRef.current === connectKey) {
+      return;
+    }
+    inFlightConnectKeyRef.current = connectKey;
+    consecutiveZeroFrameReconnectsRef.current.delete(node.device_id);
     setViewOnlyMode(viewOnly);
     try {
       if (viewOnly) {
@@ -21291,6 +21468,14 @@ export default function App() {
       .catch((e) => {
         if (mySeq !== connectSeqRef.current) return;
         setPendingStageConnect(null);
+        if (isConnectCancelledError(e)) {
+          if (immediateToStage || dest === "terminal") {
+            setActiveSection((cur) =>
+              cur === "stage" || cur === "terminal" ? "devices" : cur
+            );
+          }
+          return;
+        }
         const fb = parseFallbackConsentError(e);
         if (fb && !allowOfficialFallback) {
           if (immediateToStage || dest === "terminal") {
@@ -21393,6 +21578,9 @@ export default function App() {
         showToast(formatConnectError(e));
       })
       .finally(() => {
+        if (inFlightConnectKeyRef.current === connectKey) {
+          inFlightConnectKeyRef.current = null;
+        }
         if (mySeq === connectSeqRef.current) {
           setConnecting(false);
         }
@@ -21474,6 +21662,7 @@ export default function App() {
         await refreshHosts();
         setWirelessSecondDisplayOpen(false);
         if (windowView.kind === "main" && !isNativeMobilePlatform()) {
+          markStandaloneVmWindowHost(hostView.host_id);
           await remoteApi
             .openVmRemoteWindow(
               hostView.host_id,
@@ -21486,6 +21675,7 @@ export default function App() {
               !stageShortcutPrefsRef.current.desktopSeparateStageWindow
             )
             .catch(() => {
+              unmarkStandaloneVmWindowHost(hostView.host_id);
               handleSelectStageTarget(hostView, primaryTarget);
               setActiveSection("stage");
             });
@@ -21513,9 +21703,12 @@ export default function App() {
     },
     [
       handleSelectStageTarget,
+      isNativeMobilePlatform,
+      markStandaloneVmWindowHost,
       refreshHosts,
       resolveSecondDisplayOptionHostView,
       t,
+      unmarkStandaloneVmWindowHost,
       windowView.kind,
     ]
   );
@@ -21561,6 +21754,7 @@ export default function App() {
           broadcastSecondDisplayProvisioning(nextProvisioning);
           if (shouldOpenStandaloneWindow && primaryTarget) {
             try {
+              markStandaloneVmWindowHost(hostView.host_id);
               await remoteApi.openVmRemoteWindow(
                 hostView.host_id,
                 primaryTarget.id,
@@ -21573,6 +21767,7 @@ export default function App() {
               );
               openedAuthStandaloneWindow = true;
             } catch {
+              unmarkStandaloneVmWindowHost(hostView.host_id);
               handleSelectStageTarget(hostView, primaryTarget);
               setActiveSection("stage");
             }
@@ -21654,6 +21849,7 @@ export default function App() {
             }
             void emitHostEvent("second-display-switch-target", switchPayload).catch(() => {});
           } else {
+            markStandaloneVmWindowHost(hostView.host_id);
             await remoteApi
               .openVmRemoteWindow(
                 hostView.host_id,
@@ -21666,6 +21862,7 @@ export default function App() {
                 !stageShortcutPrefsRef.current.desktopSeparateStageWindow
               )
               .catch(() => {
+                unmarkStandaloneVmWindowHost(hostView.host_id);
                 handleSelectStageTarget({ ...hostView, targets: effectiveTargets }, targetToOpen);
                 setDesktopTouchMode(params.touchMode);
                 virtualCursorRef.current = {
@@ -21753,11 +21950,14 @@ export default function App() {
     [
       broadcastSecondDisplayProvisioning,
       handleSelectStageTarget,
+      isNativeMobilePlatform,
+      markStandaloneVmWindowHost,
       refreshHosts,
       resolveSecondDisplayOptionHostView,
       showToast,
       t,
       trackCreatedVirtualDisplay,
+      unmarkStandaloneVmWindowHost,
       windowView.kind,
     ]
   );
@@ -23117,6 +23317,7 @@ export default function App() {
       }}
       onReconnect={() => {
         if (!activeHost || !activeTarget) return;
+        consecutiveZeroFrameReconnectsRef.current.delete(activeHost.host_id);
         setStreamStale(false);
         if (!activeHost.connected) {
           setStageReconnectTrigger((n) => n + 1);
@@ -23179,6 +23380,10 @@ export default function App() {
       streamReconnectNonce={streamReconnectNonce}
       reconnectStatus={stageReconnectStatus}
       onRetryReconnectNow={() => {
+        const retryHid = activeHost?.host_id ?? retainedStage?.host.host_id ?? null;
+        if (retryHid) {
+          consecutiveZeroFrameReconnectsRef.current.delete(retryHid);
+        }
         setStageReconnectStatus(null);
         setStageReconnectTrigger((n) => n + 1);
       }}
@@ -28047,6 +28252,21 @@ export default function App() {
           onShowToast={showToast}
           pendingConnect={pendingStageConnect}
           onCancelPendingConnect={cancelPendingConnect}
+          onOpenEndpointSwitchForPending={() => {
+            const pend = pendingStageConnect;
+            if (!pend?.hostId) return;
+            const matchedNode = cloudNodes.find((n) => n.device_id === pend.hostId);
+            if (!matchedNode) return;
+            cancelPendingConnect();
+            setConnectFallbackPrompt({
+              node: matchedNode,
+              displayTitle: matchedNode.display_name,
+              dest: pend.dest ?? "window",
+              viewOnly: viewOnlyMode,
+              errorText: t("endpointSwitch.slowConnectPromptDesc"),
+              failedPinnedAddr: getDevicePreferredEndpoint(pend.hostId),
+            });
+          }}
           onRemoveBookmark={(hostId, addr, label) => {
             void remoteApi
               .removeSavedBookmark(hostId, addr)
