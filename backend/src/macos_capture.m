@@ -8497,6 +8497,172 @@ int kuku_macos_force_virtual_display_mode(
     }
 }
 
+static void kuku_ensure_virtual_display_initial_mode(
+    CGDirectDisplayID displayId,
+    uint32_t w,
+    uint32_t h,
+    double refreshHz,
+    BOOL useHiDpi,
+    uint32_t maxW,
+    uint32_t maxH
+) {
+    if (displayId == kCGNullDirectDisplay) {
+        return;
+    }
+
+    uint32_t expectW = (useHiDpi && (w * 2u > maxW || h * 2u > maxH) && (w / 2u) >= 800u && (h / 2u) >= 600u)
+        ? ((w / 2u) & ~1u)
+        : w;
+    uint32_t expectH = (useHiDpi && (w * 2u > maxW || h * 2u > maxH) && (w / 2u) >= 800u && (h / 2u) >= 600u)
+        ? ((h / 2u) & ~1u)
+        : h;
+
+    BOOL haveCur = NO;
+    BOOL curDimsMatch = NO;
+    BOOL curScaleMatch = NO;
+    CGDisplayModeRef curMode = CGDisplayCopyDisplayMode(displayId);
+    if (curMode != NULL) {
+        size_t lw = CGDisplayModeGetWidth(curMode);
+        size_t lh = CGDisplayModeGetHeight(curMode);
+        size_t pw = CGDisplayModeGetPixelWidth(curMode);
+        size_t ph = CGDisplayModeGetPixelHeight(curMode);
+        CGDisplayModeRelease(curMode);
+        curMode = NULL;
+        haveCur = YES;
+        curDimsMatch = (lw == (size_t)expectW && lh == (size_t)expectH) ? YES : NO;
+        curScaleMatch = useHiDpi
+            ? ((pw == lw * 2 && ph == lh * 2) ? YES : NO)
+            : ((pw == lw && ph == lh) ? YES : NO);
+    } else {
+        KukuMacDisplayModeInfo cgsCur;
+        if (kuku_macos_cgs_get_current_display_mode(displayId, &cgsCur) == 0) {
+            haveCur = YES;
+            curDimsMatch = (cgsCur.width == expectW && cgsCur.height == expectH) ? YES : NO;
+            curScaleMatch = useHiDpi
+                ? ((cgsCur.pixel_width == cgsCur.width * 2u && cgsCur.pixel_height == cgsCur.height * 2u) ? YES : NO)
+                : ((cgsCur.pixel_width == cgsCur.width && cgsCur.pixel_height == cgsCur.height) ? YES : NO);
+        }
+    }
+
+    if (haveCur && curDimsMatch && curScaleMatch) {
+        return;
+    }
+
+    // WindowServer may restore a persisted mode (e.g. 3840x2160) after reboot instead of
+    // activating the requested logical resolution/scale. Enumerate all modes (including
+    // duplicate low-resolution 1x modes) and explicitly apply the best matching mode.
+    NSDictionary *opts = @{ (__bridge id)kCGDisplayShowDuplicateLowResolutionModes : @YES };
+    CFArrayRef allModes = CGDisplayCopyAllDisplayModes(displayId, (__bridge CFDictionaryRef)opts);
+    if (allModes == NULL) {
+        allModes = CGDisplayCopyAllDisplayModes(displayId, NULL);
+    }
+
+    BOOL applied = NO;
+    if (allModes != NULL) {
+        CGDisplayModeRef bestMode = NULL;
+        int bestScaleRank = 0;
+        double bestHzDiff = 1e9;
+        CFIndex count = CFArrayGetCount(allModes);
+        for (CFIndex i = 0; i < count; i++) {
+            CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(allModes, i);
+            if (m == NULL || !CGDisplayModeIsUsableForDesktopGUI(m)) {
+                continue;
+            }
+            size_t lw = CGDisplayModeGetWidth(m);
+            size_t lh = CGDisplayModeGetHeight(m);
+            if (lw != (size_t)expectW || lh != (size_t)expectH) {
+                continue;
+            }
+            size_t pw = CGDisplayModeGetPixelWidth(m);
+            size_t ph = CGDisplayModeGetPixelHeight(m);
+            BOOL isExact1x = (pw == lw && ph == lh) ? YES : NO;
+            BOOL isExact2x = (pw == lw * 2 && ph == lh * 2) ? YES : NO;
+            BOOL isHiDpi = (pw > lw || ph > lh) ? YES : NO;
+
+            int scaleRank = 0;
+            if (useHiDpi ? isExact2x : isExact1x) {
+                scaleRank = 3;
+            } else if (isHiDpi == useHiDpi) {
+                scaleRank = 2;
+            } else if (!curDimsMatch) {
+                scaleRank = 1;
+            } else {
+                continue;
+            }
+
+            double mHz = CGDisplayModeGetRefreshRate(m);
+            double hzDiff = (mHz > 0.0) ? fabs(mHz - refreshHz) : 1000.0;
+            if (bestMode == NULL
+                || scaleRank > bestScaleRank
+                || (scaleRank == bestScaleRank && hzDiff < bestHzDiff)) {
+                bestMode = m;
+                bestScaleRank = scaleRank;
+                bestHzDiff = hzDiff;
+            }
+        }
+
+        if (bestMode != NULL) {
+            CGDisplayModeRetain(bestMode);
+            CFRelease(allModes);
+            allModes = NULL;
+            if (CGDisplaySetDisplayMode(displayId, bestMode, NULL) == kCGErrorSuccess) {
+                applied = YES;
+            }
+            CGDisplayModeRelease(bestMode);
+            bestMode = NULL;
+        }
+        if (allModes != NULL) {
+            CFRelease(allModes);
+            allModes = NULL;
+        }
+    }
+
+    if (!applied) {
+        // Fallback when CGDisplayCopyAllDisplayModes lags or returns NULL for a newly created virtual display.
+        KukuMacDisplayModeInfo cgsModes[256];
+        int cgsCount = kuku_macos_cgs_list_display_modes(displayId, cgsModes, 256);
+        int32_t bestModeNum = -1;
+        int bestScaleRank = 0;
+        double bestHzDiff = 1e9;
+        for (int i = 0; i < cgsCount; i++) {
+            if (cgsModes[i].width != expectW || cgsModes[i].height != expectH) {
+                continue;
+            }
+            uint32_t lw = cgsModes[i].width;
+            uint32_t lh = cgsModes[i].height;
+            uint32_t pw = cgsModes[i].pixel_width;
+            uint32_t ph = cgsModes[i].pixel_height;
+            BOOL isExact1x = (pw == lw && ph == lh) ? YES : NO;
+            BOOL isExact2x = (pw == lw * 2u && ph == lh * 2u) ? YES : NO;
+            BOOL isHiDpi = (pw > lw || ph > lh) ? YES : NO;
+
+            int scaleRank = 0;
+            if (useHiDpi ? isExact2x : isExact1x) {
+                scaleRank = 3;
+            } else if (isHiDpi == useHiDpi) {
+                scaleRank = 2;
+            } else if (!curDimsMatch) {
+                scaleRank = 1;
+            } else {
+                continue;
+            }
+
+            double mHz = (double)cgsModes[i].refresh_rate_milli / 1000.0;
+            double hzDiff = (mHz > 0.0) ? fabs(mHz - refreshHz) : 1000.0;
+            if (bestModeNum < 0
+                || scaleRank > bestScaleRank
+                || (scaleRank == bestScaleRank && hzDiff < bestHzDiff)) {
+                bestModeNum = cgsModes[i].mode_number;
+                bestScaleRank = scaleRank;
+                bestHzDiff = hzDiff;
+            }
+        }
+        if (bestModeNum >= 0) {
+            (void)kuku_macos_cgs_set_display_mode(displayId, bestModeNum, kCGConfigureForSession);
+        }
+    }
+}
+
 int kuku_macos_create_virtual_display(
     uint32_t width,
     uint32_t height,
@@ -8526,6 +8692,11 @@ int kuku_macos_create_virtual_display(
     uint32_t h = height >= 600 ? (height & ~1u) : 1080;
     double hz = (refreshRate >= 30 && refreshRate <= 144) ? (double)refreshRate : 60.0;
     BOOL useHiDpi = (hiDpi != 0);
+    // Size `CGVirtualDisplayDescriptor` backing capability to the requested display tier
+    // (<=3840x2160 default floor, expanding up to 5K/6K when needed) instead of unconditional 6K.
+    uint32_t maxW = 3840;
+    uint32_t maxH = 2160;
+    kuku_compute_virtual_display_max_bounds(w, h, useHiDpi, &maxW, &maxH);
     NSString *dispName = (customName && customName[0] != '\0')
         ? [NSString stringWithUTF8String:customName]
         : [NSString stringWithFormat:@"KuKu Virtual Display %lu", (unsigned long)(curCount + 1)];
@@ -8542,11 +8713,6 @@ int kuku_macos_create_virtual_display(
             if ([desc respondsToSelector:@selector(setName:)]) {
                 [desc setValue:dispName forKey:@"name"];
             }
-            // Size `CGVirtualDisplayDescriptor` backing capability to the requested display tier
-            // (<=2560x1440 for 1080p/2K, <=3840x2160 for 4K/1080p-HiDPI) instead of unconditional 6K.
-            uint32_t maxW = 2560;
-            uint32_t maxH = 1440;
-            kuku_compute_virtual_display_max_bounds(w, h, useHiDpi, &maxW, &maxH);
             if ([desc respondsToSelector:@selector(setMaxPixelsWide:)]) [desc setMaxPixelsWide:maxW];
             if ([desc respondsToSelector:@selector(setMaxPixelsHigh:)]) [desc setMaxPixelsHigh:maxH];
             if ([desc respondsToSelector:@selector(setSizeInMillimeters:)]) {
@@ -8620,6 +8786,13 @@ int kuku_macos_create_virtual_display(
         nanosleep(&ts, NULL);
     }
 
+    // Enforce the requested logical resolution and HiDPI scale as soon as the virtual display
+    // comes online, before ScreenCaptureKit queries it, so WindowServer cannot leave it stuck
+    // on a persisted higher-resolution mode (e.g. 3840x2160) after reboot.
+    if (online && createdId != kCGNullDirectDisplay) {
+        kuku_ensure_virtual_display_initial_mode((CGDirectDisplayID)createdId, w, h, hz, useHiDpi, maxW, maxH);
+    }
+
     // Confirm ScreenCaptureKit shareable content enumerates the new virtual display before returning
     BOOL sckSeen = NO;
     if (kuku_macos_preflight_screen_capture()) {
@@ -8675,6 +8848,12 @@ int kuku_macos_create_virtual_display(
             }
         });
         return -4;
+    }
+
+    // Re-verify the active mode once ScreenCaptureKit enumeration finishes (covers displays that
+    // came online during the SCK retry window or late WindowServer preference restoration).
+    if (online && createdId != kCGNullDirectDisplay) {
+        kuku_ensure_virtual_display_initial_mode((CGDirectDisplayID)createdId, w, h, hz, useHiDpi, maxW, maxH);
     }
 
     kuku_macos_capture_notify_display_resized(0);

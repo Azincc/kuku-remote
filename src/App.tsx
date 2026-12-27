@@ -13916,14 +13916,80 @@ export default function App() {
             }
             lastVideoPacketAt = nowPerf;
             const mobileClient = isMobileClient();
-            const maxPendingTileBatches = mobileClient ? 32 : 128;
-            if (pendingTileBatches.length >= maxPendingTileBatches) {
-              if (mobileClient) {
+            if (mobileClient) {
+              const mobileSoftPendingTileBatches = 64;
+              const mobileHardPendingTileBatches = 96;
+              if (pendingTileBatches.length >= mobileSoftPendingTileBatches) {
+                // Stage 1: Losslessly coalesce adjacent same-seq non-moveRect batches
+                // (preserving exact `refFrameSeq` watermarks and per-batch decode budget).
+                let writeIdx = 0;
+                for (let readIdx = 0; readIdx < pendingTileBatches.length; readIdx++) {
+                  const cur = pendingTileBatches[readIdx];
+                  if (writeIdx > 0) {
+                    const prev = pendingTileBatches[writeIdx - 1];
+                    if (
+                      prev.moveRects.length === 0 &&
+                      cur.moveRects.length === 0 &&
+                      prev.sourceId === cur.sourceId &&
+                      prev.refFrameSeq === cur.refFrameSeq &&
+                      prev.canvasW === cur.canvasW &&
+                      prev.canvasH === cur.canvasH &&
+                      prev.patches.length + cur.patches.length <= 64
+                    ) {
+                      const merged = new Map<number, (typeof cur.patches)[number]>();
+                      for (const p of prev.patches) {
+                        merged.set((p.gridY << 8) | p.gridX, p);
+                      }
+                      for (const p of cur.patches) {
+                        merged.set((p.gridY << 8) | p.gridX, p);
+                      }
+                      pendingTileBatches[writeIdx - 1] = {
+                        ...cur,
+                        patches: Array.from(merged.values()),
+                      };
+                      continue;
+                    }
+                  }
+                  pendingTileBatches[writeIdx++] = cur;
+                }
+                pendingTileBatches.length = writeIdx;
+
+                // Stage 2: In hybrid video mode, drop only oldest non-moveRect batches
+                // strictly after the last moveRect batch so scroll/copy history stays intact.
+                // `tileHistoryCache` was already updated in wire order during parsing.
+                if (pendingTileBatches.length >= mobileSoftPendingTileBatches) {
+                  const targetMediaCaps = activeTargetObjRef.current?.capabilities?.media;
+                  const isPureTileLiteMode =
+                    Boolean(targetMediaCaps?.supports_pure_tile_lite) &&
+                    (!targetMediaCaps?.supports_hybrid_gfx_v1 || h264RuntimeFailedRef.current);
+                  if (!isPureTileLiteMode) {
+                    let lastMoveIdx =
+                      batch.moveRects.length > 0 ? pendingTileBatches.length : -1;
+                    if (lastMoveIdx < 0) {
+                      for (let i = pendingTileBatches.length - 1; i >= 0; i--) {
+                        if (pendingTileBatches[i].moveRects.length > 0) {
+                          lastMoveIdx = i;
+                          break;
+                        }
+                      }
+                    }
+                    const trimStartIdx = lastMoveIdx + 1;
+                    if (trimStartIdx < pendingTileBatches.length) {
+                      const excess =
+                        pendingTileBatches.length - mobileSoftPendingTileBatches + 1;
+                      const removable = pendingTileBatches.length - trimStartIdx;
+                      pendingTileBatches.splice(trimStartIdx, Math.min(excess, removable));
+                    }
+                  }
+                }
+              }
+              if (pendingTileBatches.length >= mobileHardPendingTileBatches) {
                 pendingTileBatches.length = 0;
                 tileHistoryCache.clear();
                 handleRendererHybridCircuitBreak("tile_ring_overflow");
                 return;
               }
+            } else if (pendingTileBatches.length >= 128) {
               const oldest = pendingTileBatches.shift()!;
               if (oldest.moveRects.length > 0) {
                 getRenderer()?.applyHybridTilePatchBatch(oldest, false);
@@ -23806,6 +23872,7 @@ export default function App() {
   const fileTransferHooks = useMemo<FileTransferRunnerHooks>(
     () => ({
       createRemoteDir: (hid, tid, remoteDir) => remoteApi.createRemoteDir(hid, tid, remoteDir),
+      listRemoteFiles: (hid, tid, path) => remoteApi.listRemoteFiles(hid, tid, path),
       pushLocalFile: (hid, tid, localPath, destDir, transferId) =>
         remoteApi.pushLocalFileToRemote(hid, tid, localPath, destDir ?? undefined, transferId),
       pullRemoteFile: (hid, tid, remotePath, localDest, transferId) =>
@@ -27224,6 +27291,10 @@ export default function App() {
         t={t}
         hosts={hosts}
         cloudNodes={cloudNodes}
+        bookmarks={bookmarks}
+        localDeviceId={selfDeviceId}
+        selectedSelfHostedId={effectiveSelfHostedRelayId}
+        selectedOfficialNodeId={selectedOfficialNodeId || null}
         activeHost={activeHost}
         activeTarget={activeTarget}
         fileTransferHooks={fileTransferHooks}

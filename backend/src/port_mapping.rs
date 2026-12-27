@@ -2259,7 +2259,10 @@ mod tests {
         .expect("controller should connect to test host");
 
         let coord = PortMappingCoordinator::load(&dir);
-        let p_manual = PortMappingCoordinator::pick_free_local_port(Some("127.0.0.1"), None).unwrap();
+        let base_pref = 34_100 + ((uuid::Uuid::new_v4().as_u128() as u16) % 10_000);
+        let p_manual =
+            PortMappingCoordinator::pick_free_local_port(Some("127.0.0.1"), Some(base_pref))
+                .unwrap();
         let mut r_manual_in = tcp_input(host_id, "Manual Only", p_manual);
         r_manual_in.auto_start = false;
         let r_manual = coord.upsert_rule(r_manual_in).unwrap();

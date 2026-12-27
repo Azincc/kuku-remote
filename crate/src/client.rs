@@ -1791,9 +1791,13 @@ impl LatestRemoteFrameStore {
     }
 
     /// Returns `true` once the store holds either a contiguous IDR-anchored H.264/HEVC GOP
-    /// (`has_ready_h264_after(0)`) or a decoded RGBA frame, ensuring zero-drop client cutover.
+    /// (`has_ready_h264_after(0)`), has already delivered at least one decodable H.264/HEVC/AV1/VP9
+    /// frame in the current stream epoch (`last_delivered_h264_seq > 0`, surviving ring eviction of
+    /// the initial IDR after `MAX_NON_DESTRUCTIVE_H264_RING` P-frames), or holds a decoded RGBA
+    /// frame, ensuring zero-drop client cutover and continuous progress tracking.
     pub fn has_decodable_initial_frame(&self) -> bool {
         self.has_ready_h264_after(0)
+            || self.last_delivered_h264_seq.load(Ordering::Relaxed) > 0
             || self.inner.read().ok().is_some_and(|g| g.is_some())
     }
 
@@ -7364,18 +7368,26 @@ impl KrpRemoteClient {
                                                 .max(1)
                                                 as u64;
                                             let cooldown_ms =
-                                                if tripped { 3_600_000 } else { 5_000 };
+                                                if tripped { 3_600_000 } else { 30_000 };
                                             client_reader.udp_video_demoted_until_ms.fetch_max(
                                                 now_ms.saturating_add(cooldown_ms),
                                                 Ordering::Relaxed,
                                             );
                                             client_reader
+                                                .udp_demote_round
+                                                .fetch_max(1, Ordering::Relaxed);
+                                            client_reader
                                                 .udp_active
                                                 .store(false, Ordering::Relaxed);
                                             client_reader.clear_all_stores_reasm_inflight();
-                                            if client_reader.is_stream_subscribed() {
-                                                let _ = client_reader.request_keyframe();
-                                            }
+                                            kuku_proto::record_diag(
+                                                kuku_proto::DiagLevel::Info,
+                                                "net.udp",
+                                                &format!(
+                                                    "applied peer UdpStateSyncFrame demotion (tripped={tripped} reason_code={} cooldown_ms={cooldown_ms})",
+                                                    sync.reason_code,
+                                                ),
+                                            );
                                         }
                                         continue;
                                     }
@@ -17788,5 +17800,183 @@ mod tests {
         assert!(!should_enable_striped_tcp_mode(true, 1));
         assert!(should_enable_striped_tcp_mode(true, 2));
         assert!(!should_enable_striped_tcp_mode(false, 4));
+    }
+
+    #[tokio::test]
+    async fn decodable_initial_frame_and_ingest_progress_survive_ring_eviction_of_initial_idr() {
+        use std::path::{Path, PathBuf};
+        use kuku_proto::{RemoteAppEntry, RemoteNodeKind, TargetCapabilities};
+        use crate::server::{RemoteHostBackend, spawn_krp_host_server};
+
+        struct SilentHost {
+            host_id: String,
+            staging: PathBuf,
+        }
+        impl RemoteHostBackend for SilentHost {
+            fn host_identity(&self) -> (String, String, String) {
+                (self.host_id.clone(), "SilentHost".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("135790")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(
+                    tid, proof, "135790",
+                ))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "primary".into(),
+                    name: "Primary".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: TargetCapabilities::for_desktop_host(
+                        RemoteNodeKind::MacOsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Ok("c".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(
+                &self,
+                _: &str,
+                _: &str,
+                _: bool,
+                _: Option<&str>,
+            ) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let stage_dir = std::env::temp_dir().join(format!(
+            "kuku_idr_ring_evict_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&stage_dir);
+        let host = Arc::new(SilentHost {
+            host_id: format!("host-ring-evict-{}", uuid::Uuid::new_v4().simple()),
+            staging: stage_dir.clone(),
+        });
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let port = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&host) as Arc<dyn RemoteHostBackend>,
+            shut_rx,
+        )
+        .unwrap();
+        let client = KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "RingEvictTest",
+            "macos",
+            Some("135790".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let make_av1_pkt = |seq: u32, keyframe: bool| -> Vec<u8> {
+            let body: &[u8] = if keyframe {
+                &[0x0a, 0x02, 0xaa, 0xbb, 0x32, 0x02, 0x01, 0x02]
+            } else {
+                &[0x32, 0x02, 0x03, 0x04]
+            };
+            let hdr = VideoFrameHeader {
+                width: 1920,
+                height: 1080,
+                seq,
+                codec: VideoFrameCodec::Av1,
+                rotation_deg: 0,
+                keyframe,
+                yuv444: false,
+                source_id: 0,
+                payload_len: body.len() as u32,
+            };
+            hdr.encode_with_payload(body)
+        };
+
+        // Frame #1: IDR keyframe.
+        assert!(ingest_inbound_video_packet(&client, &make_av1_pkt(1, true)));
+        assert!(client.frames.has_decodable_initial_frame());
+        let (delivered_frame, mut last_seq, needs_kf) = client.frames.select_next_h264_frame(0);
+        assert!(delivered_frame.is_some());
+        assert_eq!(last_seq, 1);
+        assert!(!needs_kf);
+
+        // Frames #2..=#111 (110 contiguous P-frames): initial IDR is evicted after 96 frames.
+        for seq in 2u32..=111u32 {
+            let did_progress = ingest_inbound_video_packet(&client, &make_av1_pkt(seq, false));
+            assert!(
+                did_progress,
+                "ingest_inbound_video_packet must keep reporting did_progress=true at frame #{seq}"
+            );
+            assert!(
+                client.frames.has_decodable_initial_frame(),
+                "has_decodable_initial_frame must stay true at frame #{seq} (even after initial IDR leaves 96-frame ring)"
+            );
+            let (next_frame, next_seq, pli) = client.frames.select_next_h264_frame(last_seq);
+            assert!(next_frame.is_some(), "expected contiguous frame #{seq}");
+            assert_eq!(next_seq, seq);
+            assert!(!pli);
+            last_seq = next_seq;
+        }
+        assert!(
+            !client.frames.has_ready_h264_after(0),
+            "initial IDR should have been evicted from the 96-frame ring by frame #111"
+        );
+        assert!(client.frames.has_decodable_initial_frame());
+
+        // After `clear_h264()`, orphan P-frames before any new IDR must NOT mark initial frame decodable.
+        client.frames.clear_h264();
+        assert!(!client.frames.has_decodable_initial_frame());
+        assert!(!ingest_inbound_video_packet(&client, &make_av1_pkt(112, false)));
+        assert!(!client.frames.has_decodable_initial_frame());
+
+        // Same after `prepare_for_resubscribe(true)`.
+        client.frames.prepare_for_resubscribe(true);
+        assert!(!client.frames.has_decodable_initial_frame());
+        assert!(!ingest_inbound_video_packet(&client, &make_av1_pkt(113, false)));
+        assert!(!client.frames.has_decodable_initial_frame());
+
+        client.disconnect();
+        let _ = shut_tx.send(true);
+        let _ = std::fs::remove_dir_all(&stage_dir);
     }
 }

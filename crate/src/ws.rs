@@ -1694,16 +1694,17 @@ where
 /// 1. When `sock_addr` matches a local **physical** NIC (`IP_BOUND_IF` / `IP_UNICAST_IF`), dials the
 ///    hardware wire immediately at `t = 0ms` (`<1.5ms` LAN bypass past userspace TUN proxy interfaces);
 /// 2. **Automatic Virtual-NIC Fallback**: if the physical NIC fails or does not complete within
-///    `120ms` (e.g. VLAN isolation or peer reachable only over a virtual overlay / VPN adapter),
+///    `250ms` (e.g. VLAN isolation or peer reachable only over a virtual overlay / VPN adapter),
 ///    concurrently races the virtual NIC / OS routing table so whichever NIC achieves P2P wins!
 static LAST_TUN_BYPASS_V4_LOG_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_TUN_BYPASS_V6_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_TUN_BYPASS_UNREACH_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
-fn should_log_tun_bypass_warn_slot(slot: &AtomicU64) -> bool {
+fn should_log_tun_bypass_slot_interval(slot: &AtomicU64, min_interval_ms: u64) -> bool {
     static START: OnceLock<Instant> = OnceLock::new();
     let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
     let prev = slot.load(Ordering::Relaxed);
-    if prev != 0 && now_ms.saturating_sub(prev.saturating_sub(1)) < 3_000 {
+    if prev != 0 && now_ms.saturating_sub(prev.saturating_sub(1)) < min_interval_ms {
         return false;
     }
     slot.compare_exchange(
@@ -1716,11 +1717,43 @@ fn should_log_tun_bypass_warn_slot(slot: &AtomicU64) -> bool {
 }
 
 fn should_log_tun_bypass_warn() -> bool {
-    should_log_tun_bypass_warn_slot(&LAST_TUN_BYPASS_V4_LOG_MS)
+    should_log_tun_bypass_slot_interval(&LAST_TUN_BYPASS_V4_LOG_MS, 3_000)
 }
 
 fn should_log_tun_bypass_warn_v6() -> bool {
-    should_log_tun_bypass_warn_slot(&LAST_TUN_BYPASS_V6_LOG_MS)
+    should_log_tun_bypass_slot_interval(&LAST_TUN_BYPASS_V6_LOG_MS, 3_000)
+}
+
+fn should_log_tun_bypass_unreach_info() -> bool {
+    should_log_tun_bypass_slot_interval(&LAST_TUN_BYPASS_UNREACH_LOG_MS, 60_000)
+}
+
+fn is_host_down_or_unreachable_err(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkUnreachable
+    ) {
+        return true;
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    if err.raw_os_error() == Some(64) {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if err.raw_os_error() == Some(112) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(10064) {
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn allow_physical_dns_bypass() -> bool {
+    !cfg!(target_os = "android")
+        || !crate::p2p::android_net::current_android_networks().is_empty()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1822,16 +1855,16 @@ async fn connect_single_tuned_tcp_addr_with_mode(
     let tcp = match sock_addr.ip() {
         std::net::IpAddr::V4(v4) => {
             let (phys_cand, headstart_ms) = if !allow_if_pin {
-                (None, 120u64)
+                (None, 250u64)
             } else if let Some(lan_phys) = crate::discovery::find_local_physical_lan_bind_v4(v4) {
-                (Some(lan_phys), if is_explicit_direct { 400u64 } else { 120u64 })
+                (Some(lan_phys), if is_explicit_direct { 400u64 } else { 250u64 })
             } else if crate::discovery::should_bypass_tun_for_v4(v4) {
                 (
                     crate::discovery::find_primary_physical_egress_v4_for_target_if_tun_active(v4),
                     if is_explicit_direct { 400u64 } else { 250u64 },
                 )
             } else {
-                (None, 120u64)
+                (None, 250u64)
             };
             if let Some(phys_bind) = phys_cand {
                 if let Some(phys_sock) = build_tuned_v4_socket(Some(phys_bind)) {
@@ -1844,7 +1877,18 @@ async fn connect_single_tuned_tcp_addr_with_mode(
                         res = &mut phys_fut => match res {
                             Ok(stream) => stream,
                             Err(phys_err) => {
-                                if should_log_tun_bypass_warn() {
+                                if phys_err.kind() == io::ErrorKind::ConnectionRefused {
+                                    return Err(phys_err);
+                                }
+                                if is_host_down_or_unreachable_err(&phys_err) {
+                                    if should_log_tun_bypass_unreach_info() {
+                                        kuku_proto::record_diag(
+                                            kuku_proto::DiagLevel::Info,
+                                            "net.tun_bypass",
+                                            &format!("phys_sock connect to {sock_addr} via {:?} unreachable ({phys_err}); falling back to OS/VPN", phys_bind),
+                                        );
+                                    }
+                                } else if should_log_tun_bypass_warn() {
                                     kuku_proto::record_diag(
                                         kuku_proto::DiagLevel::Warn,
                                         "net.tun_bypass",
@@ -1904,7 +1948,18 @@ async fn connect_single_tuned_tcp_addr_with_mode(
                     res = &mut phys_fut => match res {
                         Ok(stream) => stream,
                         Err(phys_err) => {
-                            if should_log_tun_bypass_warn_v6() {
+                            if phys_err.kind() == io::ErrorKind::ConnectionRefused {
+                                return Err(phys_err);
+                            }
+                            if is_host_down_or_unreachable_err(&phys_err) {
+                                if should_log_tun_bypass_unreach_info() {
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Info,
+                                        "net.tun_bypass",
+                                        &format!("phys_sock(v6) connect to {sock_addr} via {:?} unreachable ({phys_err}); falling back to OS/VPN", phys_bind),
+                                    );
+                                }
+                            } else if should_log_tun_bypass_warn_v6() {
                                 kuku_proto::record_diag(
                                     kuku_proto::DiagLevel::Warn,
                                     "net.tun_bypass",
@@ -2109,7 +2164,7 @@ async fn fast_tcp_connect_opts_with_mode(
         let mut resolved: Vec<SocketAddr> = match lookup_res {
             Ok(iter) => iter.collect(),
             Err(dns_err) => {
-                if !cfg!(target_os = "android")
+                if allow_physical_dns_bypass()
                     && route_mode != WsDialRouteMode::OsTunOnly
                     && let Some(phys_bind) =
                         crate::discovery::find_primary_physical_egress_v4_if_tun_active()
@@ -2136,7 +2191,7 @@ async fn fast_tcp_connect_opts_with_mode(
         };
         if resolved.is_empty() {
             if !tried_physical_dns
-                && !cfg!(target_os = "android")
+                && allow_physical_dns_bypass()
                 && route_mode != WsDialRouteMode::OsTunOnly
                 && let Some(phys_bind) =
                     crate::discovery::find_primary_physical_egress_v4_if_tun_active()
@@ -2191,7 +2246,7 @@ async fn fast_tcp_connect_opts_with_mode(
         // If OS DNS returned a `198.18.0.0/15` Fake-IP TUN address and we are not explicitly in
         // `OsTunOnly` mode, query real public `A` records over the physical NIC and try real direct
         // IPs first while keeping the Fake-IP fallback for genuinely proxy-only domains.
-        if !cfg!(target_os = "android")
+        if allow_physical_dns_bypass()
             && route_mode != WsDialRouteMode::OsTunOnly
             && resolved.iter().any(|a| is_fake_tun_ipv4(a.ip()))
             && let Some(phys_bind) = crate::discovery::find_primary_physical_egress_v4_if_tun_active()
@@ -2258,7 +2313,7 @@ async fn fast_tcp_connect_opts_with_mode(
         addrs.retain(|sa| !is_fake_tun_ipv4(sa.ip()));
         if addrs.is_empty()
             && !tried_physical_dns
-            && !cfg!(target_os = "android")
+            && allow_physical_dns_bypass()
             && let Some(phys_bind) = crate::discovery::find_primary_physical_egress_v4_if_tun_active()
             && let Some((host_part, port_part)) = tcp_addr.rsplit_once(':')
             && let Ok(port_num) = port_part.parse::<u16>()
@@ -4279,5 +4334,30 @@ mod tests {
         let (legacy_addr, legacy_task) = run_krp_server(None).await;
         assert!(probe_krp_endpoint_alive(&legacy_addr, Some("host_a"), Duration::from_millis(500)).await);
         let _ = legacy_task.await;
+    }
+
+    #[test]
+    fn tun_bypass_error_classifier_and_physical_dns_guard() {
+        assert!(!is_host_down_or_unreachable_err(&io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "rst",
+        )));
+        assert!(is_host_down_or_unreachable_err(&io::Error::new(
+            io::ErrorKind::HostUnreachable,
+            "ehostunreach",
+        )));
+        assert!(is_host_down_or_unreachable_err(&io::Error::new(
+            io::ErrorKind::NetworkUnreachable,
+            "enetunreach",
+        )));
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        assert!(is_host_down_or_unreachable_err(&io::Error::from_raw_os_error(64)));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(is_host_down_or_unreachable_err(&io::Error::from_raw_os_error(112)));
+        #[cfg(windows)]
+        assert!(is_host_down_or_unreachable_err(&io::Error::from_raw_os_error(10064)));
+
+        #[cfg(not(target_os = "android"))]
+        assert!(allow_physical_dns_bypass());
     }
 }

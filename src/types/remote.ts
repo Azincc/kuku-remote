@@ -1181,11 +1181,20 @@ export interface RemoteFilesListing {
   entries: RemoteFileEntry[];
 }
 
+export type FileTransferConflictPolicy = "overwrite" | "rename" | "skip";
+
+export type FileTransferSkippedReason = "existing_skipped" | "auth_required";
+
 export interface FileTransferJob {
   id: string;
   transferId?: string;
   hostId?: string;
+  hostName?: string;
   targetId?: string;
+  batchId?: string;
+  batchLabel?: string;
+  conflictPolicy?: FileTransferConflictPolicy;
+  skippedReason?: FileTransferSkippedReason;
   direction: "upload" | "download";
   fileName: string;
   sizeBytes: number;
@@ -1195,7 +1204,7 @@ export interface FileTransferJob {
   phase?: "preparing" | "transferring" | "reconnecting";
   fromPath: string;
   toPath: string;
-  status: "queued" | "running" | "reconnecting" | "done" | "error";
+  status: "queued" | "running" | "reconnecting" | "done" | "error" | "cancelled";
   detail?: string;
   dedupHit?: boolean;
   speedBps?: number;

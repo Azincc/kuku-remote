@@ -3,11 +3,14 @@ import type { DragEvent as ReactDragEvent } from "react";
 import { listenHostEvent, remoteApi } from "../api/remote";
 import { isPermissionDeniedError, localizeRemoteError } from "../utils/errorLocalizer";
 import {
+  cancelBatchTransfers,
   clearFinishedFileTransferJobs,
   enqueueFileTransferTasks,
   ensureFileTransferProgressListener,
+  getBatchTransferSummary,
   getRememberedLocalDir,
   getRememberedRemoteDir,
+  retryFailedBatchTransfers,
   setRememberedLocalDir,
   setRememberedRemoteDir,
   updateFileTransferRunnerHooks,
@@ -15,6 +18,7 @@ import {
   type FileTransferRunnerHooks,
   type FileTransferTaskSpec,
 } from "../utils/fileTransferStore";
+import { BatchFilePushModal, type BatchSourceItem } from "./BatchFilePushModal";
 import {
   buildTransferDevicePickerGroups,
   formatTransferTargetDisplayName,
@@ -26,12 +30,17 @@ import type {
   RemoteFileEntry,
   RemoteFilesListing,
   RemoteTargetSummary,
+  SavedHostBookmark,
 } from "../types/remote";
 
 export interface TransferToolsViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   hosts: ConnectedHostView[];
   cloudNodes: MeshNodeSummary[];
+  bookmarks?: SavedHostBookmark[];
+  localDeviceId?: string;
+  selectedSelfHostedId?: string | null;
+  selectedOfficialNodeId?: string | null;
   activeHost: ConnectedHostView | null;
   activeTarget: RemoteTargetSummary | null;
   fileTransferHooks: FileTransferRunnerHooks;
@@ -181,6 +190,7 @@ interface FileBrowserPaneProps {
   onDeleteSelected: () => Promise<void>;
   onTransferSelected: () => void;
   onQuickUploadClick?: () => void;
+  onMultiSendClick?: () => void;
   onDropUploadFiles?: (files: File[]) => void;
   onDropCrossPaneEntries?: (entries: CrossPaneDragPayload["entries"]) => void;
   onInstallSelectedApk?: (localPath: string) => void;
@@ -221,6 +231,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
     onDeleteSelected,
     onTransferSelected,
     onQuickUploadClick,
+    onMultiSendClick,
     onDropUploadFiles,
     onDropCrossPaneEntries,
     onInstallSelectedApk,
@@ -462,6 +473,17 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
                 title={t("drawer.fmUploadPickerBtn")}
               >
                 {t("drawer.fmUploadPickerBtn")}
+              </button>
+            )}
+            {side === "local" && onMultiSendClick && (
+              <button
+                type="button"
+                className="kr-btn"
+                style={{ height: 28, padding: "0 10px", fontSize: 12 }}
+                onClick={onMultiSendClick}
+                title={t("drawer.fmMultiSendTooltip")}
+              >
+                {t("drawer.fmMultiSendBtn")}
               </button>
             )}
             <button
@@ -1003,7 +1025,13 @@ function renderJobStatusText(
   job: FileTransferJob,
   t: (key: string, params?: Record<string, string | number>) => string
 ): string {
+  if (job.status === "cancelled") {
+    return t("drawer.fmStatusCancelled");
+  }
   if (job.status === "done") {
+    if (job.skippedReason === "existing_skipped") {
+      return t("drawer.fmStatusSkipped");
+    }
     return job.dedupHit
       ? `${t("drawer.fmStatusDone")} · ${t("drawer.fmDedupBadge")}`
       : t("drawer.fmStatusDone");
@@ -1018,6 +1046,10 @@ function renderJobStatusText(
   return t("drawer.fmStatusRunning");
 }
 
+type QueueRenderEntry =
+  | { kind: "single"; job: FileTransferJob }
+  | { kind: "batch"; batchId: string; jobs: FileTransferJob[] };
+
 /**
  * Native core dual-pane bidirectional file manager and background transfer queue.
  */
@@ -1026,6 +1058,10 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     t,
     hosts,
     cloudNodes,
+    bookmarks = [],
+    localDeviceId = "",
+    selectedSelfHostedId = null,
+    selectedOfficialNodeId = null,
     activeHost,
     activeTarget,
     fileTransferHooks,
@@ -1043,6 +1079,9 @@ export function TransferToolsView(props: TransferToolsViewProps) {
 
   const jobs = useFileTransferJobs();
   const [queueOpen, setQueueOpen] = useState(true);
+  const [batchPushOpen, setBatchPushOpen] = useState(false);
+  const [batchPushInitialItems, setBatchPushInitialItems] = useState<BatchSourceItem[]>([]);
+  const [collapsedBatches, setCollapsedBatches] = useState<Record<string, boolean>>({});
   const quickUploadInputRef = useRef<HTMLInputElement | null>(null);
   const quickApkInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -1247,6 +1286,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
               specs.push({
                 kind: "upload_local",
                 hostId: activeHost.host_id,
+                hostName: activeHost.host_name,
                 targetId: activeTarget.id,
                 localPath: ex.localPath,
                 fileName: ex.fileName,
@@ -1260,6 +1300,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
           specs.push({
             kind: "upload_local",
             hostId: activeHost.host_id,
+            hostName: activeHost.host_name,
             targetId: activeTarget.id,
             localPath: item.path,
             fileName: item.name,
@@ -1285,6 +1326,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
       const specs: FileTransferTaskSpec[] = entries.map((item) => ({
         kind: item.isDir ? "download_dir" : "download_file",
         hostId: activeHost.host_id,
+        hostName: activeHost.host_name,
         targetId: activeTarget.id,
         remotePath: item.path,
         fileName: item.name,
@@ -1305,6 +1347,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
       const specs: FileTransferTaskSpec[] = files.map((file) => ({
         kind: "upload_web_file",
         hostId: activeHost.host_id,
+        hostName: activeHost.host_name,
         targetId: activeTarget.id,
         file,
         fileName: file.name,
@@ -1317,6 +1360,44 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     },
     [activeHost, activeTarget, mergedHooks, remoteListing?.current_path]
   );
+
+  const handleOpenBatchPush = useCallback(() => {
+    const items: BatchSourceItem[] = [];
+    if (localListing && localSelected.size > 0) {
+      for (const entry of localListing.entries) {
+        if (!localSelected.has(entry.path)) continue;
+        items.push({
+          id: `local-${entry.path}`,
+          kind: "local",
+          name: entry.name,
+          sizeBytes: entry.size_bytes,
+          isDir: entry.is_dir,
+          localPath: entry.path,
+        });
+      }
+    }
+    setBatchPushInitialItems(items);
+    setBatchPushOpen(true);
+  }, [localListing, localSelected]);
+
+  const queueEntries = useMemo<QueueRenderEntry[]>(() => {
+    const entries: QueueRenderEntry[] = [];
+    const batchMap = new Map<string, { kind: "batch"; batchId: string; jobs: FileTransferJob[] }>();
+    for (const job of jobs) {
+      if (!job.batchId) {
+        entries.push({ kind: "single", job });
+        continue;
+      }
+      let group = batchMap.get(job.batchId);
+      if (!group) {
+        group = { kind: "batch", batchId: job.batchId, jobs: [] };
+        batchMap.set(job.batchId, group);
+        entries.push(group);
+      }
+      group.jobs.push(job);
+    }
+    return entries;
+  }, [jobs]);
 
   const handleSendSelectedToRemote = () => {
     if (!localListing) return;
@@ -1586,6 +1667,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
           onQuickUploadClick={
             isTargetLive ? () => quickUploadInputRef.current?.click() : undefined
           }
+          onMultiSendClick={handleOpenBatchPush}
           onDropCrossPaneEntries={
             isTargetLive && localListing && !isVirtualDrivesRoot(localListing.current_path)
               ? (entries) => enqueuePullEntries(entries)
@@ -1697,7 +1779,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
               className="kr-fm-list"
               style={{ padding: 10, display: "flex", flexDirection: "column", gap: 8 }}
             >
-              {jobs.length === 0 ? (
+              {queueEntries.length === 0 ? (
                 <div
                   style={{
                     margin: "auto",
@@ -1712,57 +1794,216 @@ export function TransferToolsView(props: TransferToolsViewProps) {
                   {t("drawer.fmQueueEmpty")}
                 </div>
               ) : (
-                jobs.map((job) => (
-                  <div
-                    key={job.id}
-                    style={{
-                      padding: 9,
-                      borderRadius: 9,
-                      border: "1px solid var(--border-subtle)",
-                      background: "var(--bg-subbox)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 5,
-                      fontSize: 12,
-                    }}
-                  >
+                queueEntries.map((entry) => {
+                  const renderJobCard = (job: FileTransferJob, compact = false) => (
                     <div
+                      key={job.id}
                       style={{
+                        padding: compact ? "7px 8px" : 9,
+                        borderRadius: 9,
+                        border: "1px solid var(--border-subtle)",
+                        background: "var(--bg-subbox)",
                         display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 6,
+                        flexDirection: "column",
+                        gap: 4,
+                        fontSize: 12,
                       }}
                     >
-                      <span
+                      <div
                         style={{
-                          fontWeight: 600,
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 6,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 5,
+                            minWidth: 0,
+                            flex: 1,
+                          }}
+                        >
+                          <span
+                            style={{
+                              fontWeight: 600,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {job.direction === "upload" ? "→" : "←"} {job.fileName}
+                          </span>
+                          {job.hostName && (
+                            <span
+                              style={{
+                                fontSize: 10.5,
+                                padding: "1px 5px",
+                                borderRadius: 5,
+                                background: "var(--bg-elevated)",
+                                color: "var(--text-secondary)",
+                                whiteSpace: "nowrap",
+                                flexShrink: 0,
+                                maxWidth: 110,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                              }}
+                              title={job.hostName}
+                            >
+                              {job.hostName}
+                            </span>
+                          )}
+                        </div>
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: 600,
+                            color:
+                              job.status === "done"
+                                ? "var(--online-text)"
+                                : job.status === "error"
+                                  ? "var(--danger-text)"
+                                  : job.status === "cancelled"
+                                    ? "var(--text-muted)"
+                                    : "var(--accent-text)",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {renderJobStatusText(job, t)}
+                        </span>
+                      </div>
+                      {job.status === "running" &&
+                        typeof job.percent === "number" &&
+                        job.percent > 0 && (
+                          <div
+                            style={{
+                              height: 4,
+                              borderRadius: 999,
+                              background: "var(--border-subtle)",
+                              overflow: "hidden",
+                            }}
+                          >
+                            <div
+                              style={{
+                                height: "100%",
+                                width: `${Math.min(100, Math.max(2, job.percent))}%`,
+                                background: "var(--accent)",
+                                transition: "width 0.15s ease",
+                              }}
+                            />
+                          </div>
+                        )}
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: "var(--text-muted)",
                           overflow: "hidden",
                           textOverflow: "ellipsis",
                           whiteSpace: "nowrap",
+                          fontVariantNumeric: "tabular-nums",
                         }}
+                        title={job.detail ?? job.toPath}
                       >
-                        {job.direction === "upload" ? "→" : "←"} {job.fileName}
-                      </span>
-                      <span
-                        style={{
-                          fontSize: 10.5,
-                          fontWeight: 600,
-                          color:
-                            job.status === "done"
-                              ? "var(--online-text)"
-                              : job.status === "error"
-                                ? "var(--danger-text)"
-                                : "var(--accent-text)",
-                          flexShrink: 0,
-                        }}
-                      >
-                        {renderJobStatusText(job, t)}
-                      </span>
+                        {formatBytes(job.sizeBytes)}
+                        {formatSpeed(job.speedBps) ? ` · ${formatSpeed(job.speedBps)}` : ""} ·{" "}
+                        {job.detail ?? job.toPath}
+                      </div>
                     </div>
-                    {job.status === "running" &&
-                      typeof job.percent === "number" &&
-                      job.percent > 0 && (
+                  );
+
+                  if (entry.kind === "single") {
+                    return renderJobCard(entry.job);
+                  }
+
+                  const summary = getBatchTransferSummary(entry.batchId, entry.jobs);
+                  const isCollapsed = Boolean(collapsedBatches[entry.batchId]);
+                  const title =
+                    summary?.batchLabel ||
+                    t("batchPush.batchLabel", { count: summary?.hostCount ?? 1 });
+
+                  return (
+                    <div
+                      key={entry.batchId}
+                      style={{
+                        borderRadius: 10,
+                        border: "1px solid var(--border-subtle)",
+                        background: "var(--bg-elevated)",
+                        padding: 8,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 6,
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCollapsedBatches((prev) => ({
+                              ...prev,
+                              [entry.batchId]: !prev[entry.batchId],
+                            }))
+                          }
+                          style={{
+                            border: "none",
+                            background: "transparent",
+                            color: "var(--text-primary)",
+                            padding: 0,
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 5,
+                            fontSize: 12,
+                            fontWeight: 700,
+                            cursor: "pointer",
+                            minWidth: 0,
+                            textAlign: "left",
+                          }}
+                        >
+                          <span style={{ fontSize: 10, opacity: 0.75 }}>
+                            {isCollapsed ? "▸" : "▾"}
+                          </span>
+                          <span
+                            style={{
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {title}
+                          </span>
+                        </button>
+                        <span
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 600,
+                            color:
+                              summary && summary.failedJobs > 0
+                                ? "var(--danger-text)"
+                                : summary && summary.allFinished
+                                  ? "var(--online-text)"
+                                  : "var(--accent-text)",
+                            whiteSpace: "nowrap",
+                            fontVariantNumeric: "tabular-nums",
+                          }}
+                        >
+                          {summary
+                            ? t("batchPush.queueBatchProgress", {
+                                done: summary.doneJobs,
+                                total: summary.totalJobs,
+                              })
+                            : ""}
+                        </span>
+                      </div>
+
+                      {summary && summary.activeJobs > 0 && (
                         <div
                           style={{
                             height: 4,
@@ -1774,35 +2015,87 @@ export function TransferToolsView(props: TransferToolsViewProps) {
                           <div
                             style={{
                               height: "100%",
-                              width: `${Math.min(100, Math.max(2, job.percent))}%`,
+                              width: `${Math.min(100, Math.max(3, summary.percent))}%`,
                               background: "var(--accent)",
                               transition: "width 0.15s ease",
                             }}
                           />
                         </div>
                       )}
-                    <div
-                      style={{
-                        fontSize: 11,
-                        color: "var(--text-muted)",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                        fontVariantNumeric: "tabular-nums",
-                      }}
-                      title={job.detail ?? job.toPath}
-                    >
-                      {formatBytes(job.sizeBytes)}
-                      {formatSpeed(job.speedBps) ? ` · ${formatSpeed(job.speedBps)}` : ""} ·{" "}
-                      {job.detail ?? job.toPath}
+
+                      {summary && (
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 6,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                            {t("batchPush.queueBatchMeta", {
+                              hosts: summary.hostCount,
+                              failed: summary.failedJobs,
+                              skipped: summary.skippedJobs,
+                            })}
+                          </span>
+                          <div style={{ display: "flex", gap: 5 }}>
+                            {summary.activeJobs > 0 && (
+                              <button
+                                type="button"
+                                className="kr-fm-icon-btn"
+                                style={{ height: 22, fontSize: 10.5, padding: "0 7px" }}
+                                onClick={() => cancelBatchTransfers(entry.batchId)}
+                              >
+                                {t("batchPush.queueCancelBtn")}
+                              </button>
+                            )}
+                            {summary.activeJobs === 0 &&
+                              (summary.failedJobs > 0 || summary.cancelledJobs > 0) && (
+                                <button
+                                  type="button"
+                                  className="kr-fm-icon-btn"
+                                  style={{ height: 22, fontSize: 10.5, padding: "0 7px" }}
+                                  onClick={() =>
+                                    retryFailedBatchTransfers(entry.batchId, mergedHooks)
+                                  }
+                                >
+                                  {t("batchPush.queueRetryBtn")}
+                                </button>
+                              )}
+                          </div>
+                        </div>
+                      )}
+
+                      {!isCollapsed && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                          {entry.jobs.map((job) => renderJobCard(job, true))}
+                        </div>
+                      )}
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
         )}
       </div>
+
+      <BatchFilePushModal
+        open={batchPushOpen}
+        onClose={() => setBatchPushOpen(false)}
+        t={t}
+        initialItems={batchPushInitialItems}
+        connectedHosts={hosts}
+        cloudNodes={cloudNodes}
+        bookmarks={bookmarks}
+        localDeviceId={localDeviceId}
+        fileTransferHooks={mergedHooks}
+        selectedSelfHostedId={selectedSelfHostedId}
+        selectedOfficialNodeId={selectedOfficialNodeId}
+        onShowToast={onShowToast}
+      />
     </div>
   );
 }

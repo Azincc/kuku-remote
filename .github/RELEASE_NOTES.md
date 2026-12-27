@@ -1,34 +1,29 @@
-# KuKu Remote `v0.1.9.047` (2026-12-27)
+# KuKu Remote `v0.1.9.048` (2026-12-27)
 
-**P2P Zero-Disconnect Path Migration, Multi-NIC VPN-Aware Punching & UDP Pacing Optimization & Fix Android VPN UDP bypass & host loss-PLI breaker, iOS status bar & landscape safe-area, mobile Turnstile refresh, and 2FA secret copy**  
-*P2P 零断开路径热切、多网卡 VPN 感知打洞与 UDP 传输拥塞优化、修复 Android+VPN 局域网 P2P UDP 穿 TUN 与降级乒乓、iOS 状态栏与横屏异形屏避让、移动端 Turnstile 刷新与 2FA 密钥复制*
+**Add core 1-to-N multi-device batch file distribution and per-host concurrent transfer queue & Fix 96-frame long-GOP false PLI demotion storm, Android Fake-IP DNS bypass, macOS virtual display 4K jump, and mobile KuKu-GFX overflow**  
+*新增核心 1→N 多设备批量文件分发与跨主机并发传输队列、修复 96 帧长 GOP 假丢包 PLI 降级风暴、Android Fake-IP DNS 绕过、macOS 虚拟屏跳 4K 与移动端 KuKu-GFX 误熔断*
 
 ### 🐛 Bug Fixes
-- **`p2p`**: Wire android_setsocknetwork physical NIC bypass into Android client KRP-UDP, stream, WAN punch, relay UDP, and physical DNS sockets when VPN tun0 is active; remove NET_CAPABILITY_NOT_VPN from Android KukuNetworkTopologyMonitor so live VPN toggles refresh topology; route host udp_loss_pli/udp_qos_health demotions through UdpEpochCircuitBreaker + UdpStateSyncFrame to stop 30s/60s/120s UDP-TCP ping-pong; guard LanDirect against single-sample handshake_rtt spikes and fix --no-default-features cloud.rs imports
-- **`ios`**: Fix invisible white iOS status bar text in light mode and persistent system status bar over fullscreen remote desktop: enable UIViewControllerBasedStatusBarAppearance in package-ios-ipa.sh, swizzle preferredStatusBarStyle & harden primary TaoUIViewController prefersStatusBarHidden sync in ios_bridge.m + commands.rs, keep immersive bars across transient reconnects, and offset landscape edge keys/HUD/right rail/display switcher by safe-area insets
-- **`auth`**: Fix mobile Cloudflare Turnstile refresh failures: sync CookieManager.setAcceptThirdPartyCookies(webView, true) into ci_setup_android_flavors.py and add an always-accessible Refresh button, cache-busting reload, 15s stall hint, and expired prompt to TurnstileEmbedWidget
-- **`ui`**: Fix unselectable 2FA and host-connection TOTP Base32 secrets & recovery codes under global user-select:none by enabling text selection and adding copyTextSafe Copy buttons across TotpTwoFactorPanel, HostConnectionTotpPanel, 10-locale i18n, and KuKu Remote Lite
+- **`p2p`**: Fix P0 ring-eviction bug where LatestRemoteFrameStore::has_decodable_initial_frame() flipped false once the initial IDR aged out of the 96-frame queue on long-GOP streams, causing healthy P-frames after frame #96 to trigger false no_prog/orphan/udp_loss_pli storms and demote healthy 7ms LAN UDP to TCP within 5-9s
+- **`net`**: Fix 4 stale Android guards in ws.rs blocking physical DNS bypass under Clash/Mihomo Fake-IP; align client UdpStateSyncFrame demotion cooldown (30s) and udp_demote_round with host without redundant IDR requests; widen Auto same-LAN physical headstart to 250ms and stop useless OS/VPN fallback & WARN spam on LAN ECONNREFUSED/EHOSTDOWN
+- **`macos`**: Ensure macOS headless virtual display explicitly applies the requested 1920x1080 mode on online instead of inheriting persisted 4K (3840x2160) after reboot; harden mobile KuKu-GFX pending tile queue with 64/96 two-tier moveRect-safe coalescing/trimming to prevent transient GC pauses from tripping permanent tile_ring_overflow
 
 ### ✨ Improvements & Architecture
-- **`p2p`**: Rebuild P2P transport with zero-disconnect in-session PathManager: seamlessly migrate between relay, direct TCP, and direct UDP without dropping active port mappings, mic uplink, or lock state, backed by bidirectional UdpStateSyncFrame sync and live transport leg reporting across client shells
-- **`p2p`**: Add multi-NIC SocketMux, 4-class VPN-aware route topology (including Android physical network binding and topology monitoring), keyed majority-vote STUN/NAT classification, and typed Trickle-ICE with per-target puncher budgets to improve direct P2P success and stability across complex NAT and VPN networks
-- **`net`**: Add 5-class FrameScheduler, coupled 4-tuple congestion pacing, and bilateral UDP circuit breaker; restore KRP-UDP and media lanes cleanly on direct migration with widened old-leg RTT drain, verified by deterministic NAT simulation and end-to-end wire/migration regression tests
+- **`transfer`**: Upgrade core file transfer queue to serial-per-host, bounded-parallel across hosts (up to 3 concurrent hosts) so slow relays never block LAN transfers; add 1-to-N Multi-Device Batch File Push modal and grouped batch queue cards with device-group quick select, cross-OS logical destination presets, overwrite/auto-rename/skip conflict policies (preserving SHA-256 instant dedup), single-stage upload reuse, safe auth-skip without PIN/TOTP dialog storms, relay N-x traffic warning, ephemeral connection cleanup, and one-click retry failed
 
 ### 📋 中文更新说明
-- **[优化 · `p2p`]** 重构 P2P 传输与零断开会话内路径迁移引擎（PathManager）：支持在保持端口映射、麦克风上行、远端锁屏等会话状态不中断的前提下，实现中继、直连 TCP 与直连 UDP 之间的无感热切，并完善双向 UdpStateSyncFrame 与多端实时传输链路状态读取
-- **[优化 · `p2p`]** 新增多网卡 SocketMux、4 类 VPN 感知路由拓扑（含 Android 物理网卡绑定与网络拓扑监听）、带密钥多数表决 STUN/NAT 分类器及类型化 Trickle-ICE 分目标预算打洞，提升复杂 NAT 与 VPN 环境下的直连成功率与切换稳定性
-- **[优化 · `net`]** 新增 5 级优先级 FrameScheduler、四元组耦合拥塞控速与双向 UDP 熔断保护，修复直连迁移时 KRP-UDP 与媒体通道恢复及高延迟旧链路数据排空问题，并补齐确定性 NAT 仿真与协议/端到端迁移回归测试
-- **[修复 · `p2p`]** 修复 Android 开启 VPN 时客户端 KRP-UDP 视频、打洞、中继及物理 DNS 套接字漏接 android_setsocknetwork 导致局域网视频仍穿越 tun0 卡顿的问题，修复 Android 拓扑监听漏除 NET_CAPABILITY_NOT_VPN 导致运行中开关 VPN 不刷新网络纪元；将被控端 udp_loss_pli / udp_qos_health 降级接入双向 UdpEpochCircuitBreaker 与 UdpStateSyncFrame 消除 30s→60s→120s UDP/TCP 乒乓，并防止单次 handshake_rtt 毛刺误将同局域网降级为 WanP2pDirect（含无 cloud feature 三风味编译修复）
-- **[修复 · `ios`]** 修复 iOS 浅色模式顶部状态栏白字不可见与远控全屏右上角系统状态栏未隐藏的问题：修正 package-ios-ipa.sh 将 UIViewControllerBasedStatusBarAppearance 设为 true 并移除强制暗色状态栏覆写，在 ios_bridge.m 补齐 preferredStatusBarStyle 主题同步、主窗口筛选、多类 VC swizzle 与旋转后状态栏隐藏同步，以及重连期间保持远控沉浸态；修复横屏左侧快捷键、顶部 HUD、右侧工具栏与屏幕切换器被刘海/灵动岛遮挡无法点击的问题
-- **[修复 · `auth`]** 修复移动端无法刷新 Cloudflare 人机验证的问题：同步 Android 打包脚本 ci_setup_android_flavors.py 启用 WebView 第三方 Cookie（setAcceptThirdPartyCookies），为客户端内嵌 Turnstile 组件新增常驻手动刷新按钮、缓存穿透重载、15 秒卡顿提示与过期引导
-- **[修复 · `ui`]** 修复 Windows 11 等桌面端启用账号 2FA 及主机本地连接 TOTP 时 Base32 验证器密钥与恢复码因全局禁用选中而无法选中复制的问题，补齐可选中样式与基于 copyTextSafe 的一键复制按钮（同步为 Lite 轻量版补齐密钥与恢复码复制按钮）
+- **[优化 · `transfer`]** 升级核心文件传输队列为「单主机串行、跨主机最多 3 路并发」，避免慢速中继设备阻塞局域网高速传输；新增「多设备分发 (1→N)」弹窗与队列批次分组视图，支持勾选多台在线设备或按自定义分组一键全选、跨平台逻辑目录（@downloads/KukuShare 与自定义子目录）、覆盖/自动重命名/跳过已存在策略（支持 SHA-256 秒传去重）、单次暂存多端复用、未解锁设备安全跳过不弹窗轰炸、中继 N 倍流量提醒、临时连接自动清理及失败一键重试
+- **[修复 · `p2p`]** 修复客户端 96 帧环形视频队列滑出首个 IDR 关键帧后 has_decodable_initial_frame() 误翻回 false，导致 macOS 长 GOP 第 97 帧起所有健康 P 帧被误判为无进展/孤立分片并触发假丢包 PLI 风暴、在 5~9 秒内将健康 7ms 局域网 UDP 误降级到 TCP 的核心缺陷
+- **[修复 · `net`]** 补齐 ws.rs 中 4 处旧 Android 物理 DNS 守卫以修复 Clash/Mihomo Fake-IP 下物理直连解析失败；对齐双向 UdpStateSyncFrame 30s 冷却与 udp_demote_round 轮次并移除多余关键帧请求；将同局域网自动直连抢跑窗口放宽至 250ms 并收敛同局域网 ECONNREFUSED/EHOSTDOWN 无意义 TUN 回退与告警刷屏
+- **[修复 · `macos`]** 修复 macOS 无头自动虚拟显示器在重启后未显式强制应用请求的 1920x1080 模式而被 WindowServer 恢复为历史 4K（3840x2160）导致移动端编解码与带宽压力翻倍的问题；加固移动端 KuKu-GFX 待处理图块队列为 64/96 两级安全合并与 moveRect 保护裁剪，防止短暂 GC 停顿误触发永久 tile_ring_overflow 熔断
 
 ### 📦 Official Build Artifacts & Verification
 
-- **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`
-- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.047-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
-- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.047-x64.dmg`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
-- **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, static `kuku-remote-agent-*`, `kuku-linux-*`
+- **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`, `kuku-remote-core-win-x64-0.1.9.048.exe.gz`
+- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.048-arm64.dmg`, `KuKu-Remote-macos-arm64-0.1.9.048.app.tar.gz`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
+- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.048-x64.dmg`, `KuKu-Remote-macos-x64-0.1.9.048.app.tar.gz`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
+- **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, `kuku-remote-core-linux-x64-0.1.9.048.gz`, static `kuku-remote-agent-*`, `kuku-linux-*`
 - **Android (`arm64-v8a`, fixed release keystore SHA-256)**: `full`, `controller`, `agent` APKs
 - **iOS / iPadOS 14+ (`arm64`)**: `KuKu-Remote-ios-arm64-unsigned.ipa`
+- **Split UI OTA (`UIBundle`)**: `ui-bundle-0.1.9.048.tar.gz`
 - **Verification**: Every binary and Split OTA archive is accompanied by `.sha256`, `SHA256SUMS.txt`, and GitHub Build Provenance Attestation.
