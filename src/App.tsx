@@ -22157,10 +22157,11 @@ export default function App() {
     };
   }, [activeHost?.connected, activeSection, windowView.kind]);
 
+  const hasActiveStageHost = Boolean(activeHost);
   useEffect(() => {
     if (!isMobileUi) return;
     const inActiveStage = Boolean(
-      (activeSection === "stage" || Boolean(standaloneReq)) && activeHost?.connected
+      (activeSection === "stage" && hasActiveStageHost) || Boolean(standaloneReq)
     );
     const inTerminalFullscreen = Boolean(
       activeSection === "terminal" && terminalFullscreen
@@ -22171,7 +22172,7 @@ export default function App() {
     );
     void remoteApi.setMobileKeepScreenAwake(keepAwake).catch(() => {});
     void remoteApi.setMobileImmersiveSystemBars(inActiveStage || inTerminalFullscreen).catch(() => {});
-  }, [isMobileUi, activeSection, standaloneReq, activeHost?.connected, terminalFullscreen]);
+  }, [isMobileUi, activeSection, standaloneReq, hasActiveStageHost, activeHost?.connected, terminalFullscreen]);
 
   useEffect(() => {
     if (!isMobileUi || typeof window === "undefined") return;

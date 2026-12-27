@@ -569,7 +569,7 @@ pub async fn probe_krp_endpoint_alive(
         } else {
             format!("{host}:{port}")
         };
-        let Ok(stream) = TcpStream::connect(&connect_addr).await else {
+        let Ok(stream) = connect_topology_aware_tcp(&connect_addr, timeout).await else {
             return false;
         };
         configure_low_latency_tcp(&stream);
@@ -965,9 +965,18 @@ pub(crate) async fn resolve_real_ipv4_via_physical_dns(
     };
     let sref = socket2::SockRef::from(&s2);
     crate::discovery::disable_windows_udp_connreset_raw(&sref);
-    let allow_if_pin =
-        !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
-    if allow_if_pin {
+    let android_net_bound = crate::p2p::android_net::bind_sockref_to_android_network(
+        &sref,
+        Some(std::net::IpAddr::V4(phys_bind.0)),
+        Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(223, 5, 5, 5))),
+        true,
+    );
+    let tun_active = crate::discovery::is_any_tun_adapter_active();
+    if cfg!(target_os = "android") && tun_active && !android_net_bound {
+        return Vec::new();
+    }
+    let allow_if_pin = !cfg!(target_os = "android") || !tun_active;
+    if allow_if_pin && !android_net_bound {
         crate::discovery::bind_ipv4_socket_to_interface(&sref, phys_bind.1);
     }
     let bind_sa = SocketAddr::from((phys_bind.0, 0));
@@ -1391,6 +1400,32 @@ pub(crate) fn configure_low_latency_tcp_for_mode(stream: &TcpStream, via_relay: 
     let _ = sock_ref.set_tcp_keepalive(&ka);
 }
 
+/// Dials a TCP endpoint using `NetworkEnvManager` 4-class route selection (physical LAN NIC pin /
+/// Android `android_setsocknetwork` bypass for LAN, virtual interface routing for SD-WAN overlays,
+/// and fast Happy-Eyeballs fallback).
+pub(crate) async fn connect_topology_aware_tcp(
+    tcp_addr: &str,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    if let Ok(sa) = tcp_addr.parse::<SocketAddr>() {
+        if sa.ip().is_loopback() {
+            return tokio::time::timeout(timeout, TcpStream::connect(sa))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "loopback connect timed out"))?;
+        }
+        let snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+        let mode = if snap.decide_target_route(sa.ip()).is_sdwan_overlay() {
+            WsDialRouteMode::OsTunOnly
+        } else {
+            WsDialRouteMode::Auto
+        };
+        return tokio::time::timeout(timeout, connect_single_tuned_tcp_addr_with_mode(sa, mode))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tcp connect timed out"))?;
+    }
+    fast_tcp_connect_opts_with_mode(tcp_addr, timeout, false, WsDialRouteMode::Auto).await
+}
+
 fn build_tuned_v4_socket(
     bind_if: Option<(std::net::Ipv4Addr, Option<u32>)>,
 ) -> Option<tokio::net::TcpSocket> {
@@ -1402,9 +1437,16 @@ fn build_tuned_v4_socket(
         let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
     }
     if let Some((local_v4, if_idx)) = bind_if {
-        let allow_if_pin =
-            !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
-        if allow_if_pin {
+        let android_net_bound = crate::p2p::android_net::bind_sockref_to_android_network(
+            &sref,
+            Some(std::net::IpAddr::V4(local_v4)),
+            None,
+            true,
+        );
+        let allow_if_pin = !cfg!(target_os = "android")
+            || android_net_bound
+            || !crate::discovery::is_any_tun_adapter_active();
+        if allow_if_pin && !android_net_bound {
             crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
         }
         if s.bind(SocketAddr::new(std::net::IpAddr::V4(local_v4), 0)).is_err() {
@@ -1450,13 +1492,20 @@ fn build_tuned_v6_socket(
         let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
     }
     if let Some((local_v6, if_idx)) = bind_if {
-        let allow_if_pin =
-            !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
-        if allow_if_pin {
+        let android_net_bound = crate::p2p::android_net::bind_sockref_to_android_network(
+            &sref,
+            Some(std::net::IpAddr::V6(local_v6)),
+            None,
+            true,
+        );
+        let allow_if_pin = !cfg!(target_os = "android")
+            || android_net_bound
+            || !crate::discovery::is_any_tun_adapter_active();
+        if allow_if_pin && !android_net_bound {
             crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
         }
         if s.bind(SocketAddr::new(std::net::IpAddr::V6(local_v6), 0)).is_err() {
-            if allow_if_pin {
+            if allow_if_pin && !android_net_bound {
                 crate::discovery::bind_ipv6_socket_to_interface(&sref, None);
             }
             return None;
@@ -1695,12 +1744,15 @@ async fn connect_single_tuned_tcp_addr_with_mode(
     }
 
     if route_mode == WsDialRouteMode::PhysicalBypassOnly {
-        let allow_if_pin =
-            !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
+        let has_android_net =
+            !crate::p2p::android_net::current_android_networks().is_empty();
+        let allow_if_pin = !cfg!(target_os = "android")
+            || has_android_net
+            || !crate::discovery::is_any_tun_adapter_active();
         if !allow_if_pin {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
-                "physical bypass disabled while Android TUN is active",
+                "physical bypass disabled while Android TUN is active without net_handle",
             ));
         }
         let tcp = match sock_addr.ip() {
@@ -1754,8 +1806,19 @@ async fn connect_single_tuned_tcp_addr_with_mode(
 
     let is_explicit_direct = crate::system_proxy::current_user_proxy_settings().mode
         == crate::system_proxy::NetworkProxyMode::Direct;
-    let allow_if_pin =
-        !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
+    let snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+    if snap.decide_target_route(sock_addr.ip()).is_sdwan_overlay() {
+        let tcp = match sock_addr.ip() {
+            std::net::IpAddr::V4(v4) => connect_v4_fallback_virtual_or_os(sock_addr, v4).await?,
+            std::net::IpAddr::V6(_) => connect_v6_fallback_os(sock_addr).await?,
+        };
+        configure_low_latency_tcp(&tcp);
+        return Ok(tcp);
+    }
+    let has_android_net = !crate::p2p::android_net::current_android_networks().is_empty();
+    let allow_if_pin = !cfg!(target_os = "android")
+        || has_android_net
+        || !crate::discovery::is_any_tun_adapter_active();
     let tcp = match sock_addr.ip() {
         std::net::IpAddr::V4(v4) => {
             let (phys_cand, headstart_ms) = if !allow_if_pin {
@@ -2713,12 +2776,36 @@ pub(crate) async fn client_ws_connect_with_route(
                 )
             })?;
             let host_nat_stride = crate::udp_stream::lookup_peer_nat_stride(peer_sock.ip());
-            let udp_s = crate::udp_stream::connect_udp_reliable_stream_with_nat_stride(
-                peer_sock,
-                Duration::from_millis(2200),
-                host_nat_stride,
-            )
-            .await?;
+            let udp_s = if let Some((mux, punch_tok)) =
+                crate::udp_stream::resolve_scoped_verified_mux_path(peer_sock)
+            {
+                crate::udp_stream::connect_udp_reliable_stream_over_mux_with_nat_stride(
+                    mux,
+                    peer_sock,
+                    punch_tok,
+                    Duration::from_millis(2200),
+                    host_nat_stride,
+                )
+                .await?
+            } else if let Some(mut vpath) =
+                crate::udp_stream::resolve_scoped_verified_udp_path(peer_sock)
+            {
+                if vpath.peer_nat_stride.is_none() {
+                    vpath.peer_nat_stride = host_nat_stride;
+                }
+                crate::udp_stream::connect_udp_reliable_stream_with_verified_path(
+                    vpath,
+                    Duration::from_millis(2200),
+                )
+                .await?
+            } else {
+                crate::udp_stream::connect_udp_reliable_stream_with_nat_stride(
+                    peer_sock,
+                    Duration::from_millis(2200),
+                    host_nat_stride,
+                )
+                .await?
+            };
             (WsStream::Udp(udp_s), false)
         } else {
             let is_control_plane =
@@ -2792,15 +2879,29 @@ pub(crate) async fn client_ws_connect_with_route(
                     }
                 };
                 let parsed_host = split_host_and_port(&tcp_addr).map(|(h, _)| h);
-                let target_is_wan = parsed_host.as_deref().is_some_and(|h| !is_lan_host(h));
-                // On Android, `VpnService` routes app traffic by UID/fwmark policy rules, so
-                // unprotected `IP_UNICAST_IF` cannot bypass the TUN and only burns ~1.6s timing
-                // out on WAN dials before falling back to `OsTunOnly`.
-                let phys_tun_bypass_avail = !cfg!(target_os = "android")
+                let parsed_literal_ip = parsed_host
+                    .as_deref()
+                    .and_then(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok());
+                let env_snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+                let target_is_sdwan_overlay = parsed_literal_ip
+                    .is_some_and(|ip| env_snap.decide_target_route(ip).is_sdwan_overlay());
+                let target_is_wan = !target_is_sdwan_overlay
+                    && parsed_host.as_deref().is_some_and(|h| !is_lan_host(h));
+                let has_android_phys_net = cfg!(target_os = "android")
+                    && !crate::p2p::android_net::current_android_networks().is_empty();
+                let phys_tun_bypass_avail = (!cfg!(target_os = "android") || has_android_phys_net)
                     && target_is_wan
+                    && env_snap.has_forward_proxy_tun
                     && crate::discovery::find_primary_physical_egress_v4_if_tun_active().is_some();
 
-                let direct_result: io::Result<WsStream> = if phys_tun_bypass_avail
+                let direct_result: io::Result<WsStream> = if target_is_sdwan_overlay {
+                    dial_and_tls(
+                        WsDialRouteMode::OsTunOnly,
+                        Duration::from_secs(4),
+                        Duration::from_secs(4),
+                    )
+                    .await
+                } else if phys_tun_bypass_avail
                     && user_proxy_mode == crate::system_proxy::NetworkProxyMode::Direct
                 {
                     dial_and_tls(
@@ -2836,38 +2937,74 @@ pub(crate) async fn client_ws_connect_with_route(
                             }
                         }
                     } else {
-                        match dial_and_tls(
+                        // Fast 180ms Happy-Eyeballs stagger instead of a blocking 1600ms+2800ms
+                        // serial timeout that previously swallowed outer 650-1200ms P2P probe budgets!
+                        let phys_fut = dial_and_tls(
                             WsDialRouteMode::PhysicalBypassOnly,
                             Duration::from_millis(1600),
                             Duration::from_millis(2800),
-                        )
-                        .await
-                        {
-                            Ok(s) => Ok(s),
-                            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
-                            Err(phys_err) => {
-                                invalidate_dns_cache_host(&tcp_addr);
-                                if should_log_tun_bypass_warn() {
-                                    kuku_proto::record_diag(
-                                        kuku_proto::DiagLevel::Warn,
-                                        "net.tun_bypass",
-                                        &format!(
-                                            "physical bypass TCP+TLS to {tcp_addr} failed ({phys_err}); trying OS/TUN route"
-                                        ),
-                                    );
+                        );
+                        tokio::pin!(phys_fut);
+                        let stagger = tokio::time::sleep(Duration::from_millis(180));
+                        tokio::pin!(stagger);
+                        tokio::select! {
+                            biased;
+                            res = &mut phys_fut => match res {
+                                Ok(s) => Ok(s),
+                                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
+                                Err(phys_err) => {
+                                    invalidate_dns_cache_host(&tcp_addr);
+                                    if should_log_tun_bypass_warn() {
+                                        kuku_proto::record_diag(
+                                            kuku_proto::DiagLevel::Warn,
+                                            "net.tun_bypass",
+                                            &format!(
+                                                "physical bypass TCP+TLS to {tcp_addr} failed ({phys_err}); trying OS/TUN route"
+                                            ),
+                                        );
+                                    }
+                                    match dial_and_tls(
+                                        WsDialRouteMode::OsTunOnly,
+                                        Duration::from_secs(4),
+                                        Duration::from_millis(4500),
+                                    )
+                                    .await
+                                    {
+                                        Ok(s) => {
+                                            mark_prefer_os_tun_ws_route(&host_key, true);
+                                            Ok(s)
+                                        }
+                                        Err(tun_err) => Err(tun_err),
+                                    }
                                 }
-                                match dial_and_tls(
+                            },
+                            _ = &mut stagger => {
+                                let tun_fut = dial_and_tls(
                                     WsDialRouteMode::OsTunOnly,
                                     Duration::from_secs(4),
                                     Duration::from_millis(4500),
-                                )
-                                .await
-                                {
-                                    Ok(s) => {
-                                        mark_prefer_os_tun_ws_route(&host_key, true);
-                                        Ok(s)
-                                    }
-                                    Err(tun_err) => Err(tun_err),
+                                );
+                                tokio::pin!(tun_fut);
+                                tokio::select! {
+                                    r1 = &mut phys_fut => match r1 {
+                                        Ok(s) => Ok(s),
+                                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
+                                        Err(_) => match tun_fut.await {
+                                            Ok(s) => {
+                                                mark_prefer_os_tun_ws_route(&host_key, true);
+                                                Ok(s)
+                                            }
+                                            Err(e) => Err(e),
+                                        },
+                                    },
+                                    r2 = &mut tun_fut => match r2 {
+                                        Ok(s) => {
+                                            mark_prefer_os_tun_ws_route(&host_key, true);
+                                            Ok(s)
+                                        }
+                                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
+                                        Err(_) => phys_fut.await,
+                                    },
                                 }
                             }
                         }

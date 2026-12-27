@@ -1707,7 +1707,7 @@ async fn connect_cloud_relay_node_inner(
         &client,
         format!("relay://{}", target_device_id),
         client.is_connected(),
-        client.transport_kind,
+        client.active_transport_kind(),
         ticket.policy,
     );
     state.record_authorized_session_lease(&client, None, None, None, clean_pin.as_deref());

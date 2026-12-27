@@ -340,6 +340,7 @@ class KukuMediaProjectionService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        runCatching { com.kukuvm.remote.KukuNetworkTopologyMonitor.attach(applicationContext) }
         when (intent?.action) {
             ACTION_DISCONNECT_SESSIONS -> {
                 KukuAccessibilityService.triggerEmergencyDisconnect("notification_disconnect")

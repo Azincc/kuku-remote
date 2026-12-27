@@ -23,6 +23,7 @@ pub mod mobile_antifraud;
 pub mod net_profile;
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) mod nvenc_abi;
+pub mod p2p;
 pub mod p2p_config;
 #[cfg(feature = "piv")]
 pub mod piv;

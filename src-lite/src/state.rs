@@ -308,7 +308,7 @@ impl std::fmt::Debug for DebugClientRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DebugClientRef")
             .field("host_id", &self.0.host_id)
-            .field("addr", &self.0.addr)
+            .field("addr", &self.0.active_addr())
             .finish()
     }
 }

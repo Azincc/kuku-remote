@@ -1372,7 +1372,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
   background: rgb(38 38 38 / .9); color: #fff;
 }
 .kr-stage-main .kr-kuku-edge-zones .kr-kuku-edge-pill {
-  border-color: rgb(255 255 255 / .2); border-left: none; border-radius: 0 11px 11px 0;
+  border-color: rgb(255 255 255 / .2); border-radius: 11px;
   color: #fafafa; background: rgba(15, 19, 28, 0.56);
 }
 .kr-stage-main .kr-kuku-edge-zones .kr-kuku-edge-pill.pressed { color: #0a0a0a; background: #fafafa; }

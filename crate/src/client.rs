@@ -511,7 +511,7 @@ impl KrpProbeStage {
 
     pub(crate) fn is_udp_control_transport(&self) -> bool {
         match self {
-            KrpProbeStage::Ready(c) => c.addr.starts_with("udp://"),
+            KrpProbeStage::Ready(c) => c.active_addr().starts_with("udp://"),
             KrpProbeStage::AuthPending(p) => {
                 p.shared_udp_transport.is_some() || p.endpoint.starts_with("udp://")
             }
@@ -549,7 +549,7 @@ impl KrpProbeStage {
 
     pub(crate) fn peer_ip_family(&self) -> &'static str {
         let addr = match self {
-            KrpProbeStage::Ready(c) => c.peer.addr,
+            KrpProbeStage::Ready(c) => c.resolved_peer_addr(),
             KrpProbeStage::AuthPending(p) => p.peer.addr,
         };
         match addr.map(|sa| sa.ip().to_canonical()) {
@@ -561,7 +561,7 @@ impl KrpProbeStage {
 
     pub(crate) fn is_via_local_tun(&self) -> bool {
         let local_ip = match self {
-            KrpProbeStage::Ready(c) => c.peer.local_ip,
+            KrpProbeStage::Ready(c) => c.active_transport.snapshot().local_ip,
             KrpProbeStage::AuthPending(p) => p.peer.local_ip,
         };
         local_ip.is_some_and(crate::discovery::is_local_tun_interface_ip)
@@ -2100,7 +2100,24 @@ impl LatestRemoteFrameStore {
     }
 }
 
+struct ClientWriterLegSwitch {
+    writer: tokio::io::WriteHalf<crate::ws::WsStream>,
+    e2ee_tx: crate::e2ee::KrpE2eeHalfCipher,
+    commit_plain: Vec<u8>,
+    done_tx: oneshot::Sender<Result<(), String>>,
+}
+
+struct ClientReaderLegSwitch {
+    leg_id: u64,
+    reader: tokio::io::ReadHalf<crate::ws::WsStream>,
+    rx_buf: Vec<u8>,
+    rx_frag: Option<(u8, Vec<u8>)>,
+    e2ee_rx: crate::e2ee::KrpE2eeHalfCipher,
+    switched_tx: oneshot::Sender<()>,
+}
+
 enum OutboundItem {
+    SwitchLeg(Box<ClientWriterLegSwitch>),
     Text(String),
     /// Direct-link bulk `UploadPackageChunk` JSON request eligible for `Weak` (`0x7D`) or `None` (`0x7C`).
     /// All other JSON RPCs use `Text`, which ALWAYS seals under `0x7F` Full AEAD.
@@ -2813,6 +2830,16 @@ pub struct KrpRemoteClient {
     pub via_relay: bool,
     pub is_lan_endpoint: bool,
     pub e2ee_active: bool,
+    e2ee_transcript_id: Option<[u8; 32]>,
+    peer_welcome_flags: u32,
+    active_transport: crate::p2p::path_manager::ActiveTransportHandle,
+    next_migration_leg_id: AtomicU64,
+    migration_lock: tokio::sync::Mutex<()>,
+    reader_leg_switch_tx: mpsc::UnboundedSender<ClientReaderLegSwitch>,
+    media_lane_epoch_tx: watch::Sender<u64>,
+    weak_self: std::sync::OnceLock<std::sync::Weak<KrpRemoteClient>>,
+    last_rx_ms: Arc<AtomicU64>,
+    last_pong_or_ctrl_rx_ms: Arc<AtomicU64>,
     pub effective_encryption_mode: kuku_proto::DirectCipherMode,
     pub transport_kind: TransportPathKind,
     pub handshake_rtt_ms: u32,
@@ -2820,7 +2847,7 @@ pub struct KrpRemoteClient {
     udp_active: Arc<AtomicBool>,
     pure_tile_lite_active: Arc<AtomicBool>,
     viewer_sends_acks: Arc<AtomicBool>,
-    udp_fast_tx: Option<Arc<UdpFastEndpoint>>,
+    udp_fast_tx: RwLock<Option<Arc<UdpFastEndpoint>>>,
     pub host_id: String,
     pub host_name: String,
     live_host_name: RwLock<String>,
@@ -2893,6 +2920,9 @@ pub struct KrpRemoteClient {
     udp_orphan_pkts_count: AtomicU64,
     udp_no_progress_frames_count: AtomicU64,
     last_reliable_hover_sync_ms: AtomicU64,
+    last_mirrored_video_ack_ms: AtomicU64,
+    frames_since_mirrored_ack: AtomicU32,
+    udp_circuit_breaker: crate::p2p::subtransport::UdpEpochCircuitBreaker,
     pending_trailing_hover: Mutex<Option<(u64, Vec<u8>)>>,
     tcp_video_frames_rx: AtomicU64,
     last_tcp_video_rx_ms: AtomicU64,
@@ -2922,6 +2952,10 @@ pub struct KrpRemoteClient {
     active_cursor_capture: Mutex<Option<(String, bool)>>,
     active_host_cursor_hidden: Mutex<Option<(String, bool)>>,
     active_hybrid_gfx: Mutex<Option<ActiveHybridGfxConfig>>,
+    active_preferred_codec: Mutex<Option<kuku_proto::PreferredVideoCodec>>,
+    active_mic_uplink: Mutex<Option<ActiveMicUplinkConfig>>,
+    active_lock_on_disconnect: Mutex<Option<bool>>,
+    active_attached_terminals: Mutex<HashMap<String, ActiveAttachedTerminal>>,
     auto_clipboard_enabled: AtomicBool,
     has_active_multitouch: AtomicBool,
     has_active_mouse_buttons: AtomicBool,
@@ -2936,6 +2970,24 @@ struct ActiveHybridGfxConfig {
     stream_slot: Option<u16>,
     max_patch_kbps: Option<u32>,
     allow_pure_tile_lite: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveMicUplinkConfig {
+    target_id: String,
+    sample_rate_hz: u32,
+    channels: u8,
+    mode: MicUplinkMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveAttachedTerminal {
+    target_id: String,
+    term_id: String,
+    term_num: u16,
+    cols: u16,
+    rows: u16,
+    last_offset: u64,
 }
 
 const CLIENT_UDP_ROUND1_COOLDOWN_MS: u64 = 30_000;
@@ -4275,6 +4327,9 @@ impl KrpRemoteClient {
             .map(str::to_owned);
         let hello_flags = kuku_proto::KRP_HELLO_FLAG_SUPPORTS_HANDOFF
             | KRP_HELLO_FLAG_LARGE_UDP_FRAGS
+            | kuku_proto::KRP_HELLO_FLAG_DIRECT_MULTI_LANE
+            | kuku_proto::KRP_HELLO_FLAG_INBAND_PATH_MIGRATION
+            | kuku_proto::KRP_HELLO_FLAG_COORDINATED_UDP_SYNC
             | if clean_handoff_token.is_some() {
                 kuku_proto::KRP_HELLO_FLAG_HANDOFF_RESUME
             } else if is_current_connect_auto_reconnect() {
@@ -4541,6 +4596,7 @@ impl KrpRemoteClient {
             welcome_supports_remote_ota,
             selected_direct_cipher,
             welcome_candidate_addrs,
+            welcome_flags,
         ) = match welcome_msg {
             KrpRpcMessage::Welcome {
                 host_id,
@@ -4559,6 +4615,7 @@ impl KrpRemoteClient {
                 supports_remote_ota,
                 selected_direct_cipher,
                 candidate_addrs,
+                welcome_flags,
                 ..
             } => (
                 host_id,
@@ -4577,6 +4634,7 @@ impl KrpRemoteClient {
                 supports_remote_ota,
                 selected_direct_cipher,
                 candidate_addrs,
+                welcome_flags,
             ),
             KrpRpcMessage::Error { message, .. } => return Err(message),
             other => return Err(format!("unexpected handshake message: {other:?}")),
@@ -4647,12 +4705,77 @@ impl KrpRemoteClient {
             ping_interval.tick().await;
             let mut first_ping_sent_ms: u64 = 0;
             let mut stashed_high: Option<OutboundItem> = None;
+            let mut frame_sched: crate::p2p::scheduler::FrameScheduler<OutboundItem> =
+                crate::p2p::scheduler::FrameScheduler::new();
+            let enqueue_client_item =
+                |sched: &mut crate::p2p::scheduler::FrameScheduler<OutboundItem>,
+                 item: OutboundItem| {
+                    use crate::p2p::scheduler::{
+                        FramePriorityClass, MAX_FAIR_TUNNEL_QUANTUM_BYTES, classify_binary_frame,
+                        slice_oversized_tunnel_data,
+                    };
+                    match item {
+                        OutboundItem::SwitchLeg(_)
+                        | OutboundItem::Ping(_)
+                        | OutboundItem::Pong(_) => {
+                            sched.push(FramePriorityClass::P0Critical, 64, item);
+                        }
+                        OutboundItem::Close => {
+                            sched.request_close(OutboundItem::Close);
+                        }
+                        OutboundItem::Text(s) => {
+                            let len = s.len();
+                            sched.push(
+                                FramePriorityClass::P2ControlAndAudio,
+                                len,
+                                OutboundItem::Text(s),
+                            );
+                        }
+                        OutboundItem::BulkText(s) => {
+                            let len = s.len();
+                            sched.push(
+                                FramePriorityClass::P4BulkTransfer,
+                                len,
+                                OutboundItem::BulkText(s),
+                            );
+                        }
+                        OutboundItem::Binary(b) => {
+                            let cls = classify_binary_frame(&b);
+                            if cls == FramePriorityClass::P4BulkTransfer
+                                && b.first().copied() == Some(kuku_proto::OP_TUNNEL_DATA)
+                                && b.len() > 5 + MAX_FAIR_TUNNEL_QUANTUM_BYTES
+                            {
+                                for part in
+                                    slice_oversized_tunnel_data(b, MAX_FAIR_TUNNEL_QUANTUM_BYTES)
+                                {
+                                    let plen = part.len();
+                                    sched.push(
+                                        FramePriorityClass::P4BulkTransfer,
+                                        plen,
+                                        OutboundItem::Binary(part),
+                                    );
+                                }
+                            } else {
+                                let blen = b.len();
+                                sched.push(cls, blen, OutboundItem::Binary(b));
+                            }
+                        }
+                    }
+                };
             let mut last_pointer_state = None;
             let mut weak_head_buf = [0u8; crate::e2ee::WEAK_SPLIT_HEAD_BUF_LEN];
             let mut sealed_scratch = Vec::with_capacity(4096);
             loop {
+                while let Ok(ready_hi) = high_rx.try_recv() {
+                    enqueue_client_item(&mut frame_sched, ready_hi);
+                }
+                while let Ok(ready_lo) = rx.try_recv() {
+                    enqueue_client_item(&mut frame_sched, ready_lo);
+                }
                 let next_item = if let Some(item) = stashed_high.take() {
                     Some(item)
+                } else if let Some((_, scheduled)) = frame_sched.pop_next() {
+                    Some(scheduled)
                 } else {
                     tokio::select! {
                         biased;
@@ -4663,11 +4786,23 @@ impl KrpRemoteClient {
                             None
                         }
                         hi = high_rx.recv() => match hi {
-                            Some(item) => Some(item),
+                            Some(item) => {
+                                enqueue_client_item(&mut frame_sched, item);
+                                while let Ok(more) = high_rx.try_recv() {
+                                    enqueue_client_item(&mut frame_sched, more);
+                                }
+                                frame_sched.pop_next().map(|(_, it)| it)
+                            }
                             None => break,
                         },
                         lo = rx.recv() => match lo {
-                            Some(item) => Some(item),
+                            Some(item) => {
+                                enqueue_client_item(&mut frame_sched, item);
+                                while let Ok(more_hi) = high_rx.try_recv() {
+                                    enqueue_client_item(&mut frame_sched, more_hi);
+                                }
+                                frame_sched.pop_next().map(|(_, it)| it)
+                            }
                             None => break,
                         },
                         _ = ping_interval.tick() => {
@@ -4759,6 +4894,46 @@ impl KrpRemoteClient {
                         }
                     };
                     let res = match item {
+                        OutboundItem::SwitchLeg(mut sw) => {
+                            if !sw.commit_plain.is_empty()
+                                && let Some(ref mut old_cipher) = e2ee_tx
+                                && old_cipher
+                                    .seal_into(
+                                        crate::e2ee::E2EE_INNER_BINARY,
+                                        &sw.commit_plain,
+                                        &mut sealed_scratch,
+                                    )
+                                    .is_ok()
+                            {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(1200),
+                                    write_ws_frame(&mut writer, 0x2, &sealed_scratch, true),
+                                )
+                                .await;
+                            }
+                            if !sw.commit_plain.is_empty() {
+                                if let Err(err) = sw.e2ee_tx.seal_into(
+                                    crate::e2ee::E2EE_INNER_BINARY,
+                                    &sw.commit_plain,
+                                    &mut sealed_scratch,
+                                ) {
+                                    let _ = sw.done_tx.send(Err(err));
+                                    continue;
+                                }
+                                if let Err(err) =
+                                    write_ws_frame(&mut sw.writer, 0x2, &sealed_scratch, true).await
+                                {
+                                    let _ = sw.done_tx.send(Err(format!(
+                                        "failed writing commit sentinel on new leg: {err}"
+                                    )));
+                                    continue;
+                                }
+                            }
+                            writer = sw.writer;
+                            e2ee_tx = Some(sw.e2ee_tx);
+                            let _ = sw.done_tx.send(Ok(()));
+                            Ok(())
+                        }
                         OutboundItem::Text(s) => {
                             if let Some(ref mut cipher) = e2ee_tx {
                                 match cipher.seal_into(
@@ -4968,12 +5143,40 @@ impl KrpRemoteClient {
 
         let (term_notify_tx, _) = watch::channel(0u64);
         let (control_events_tx, _) = tokio::sync::broadcast::channel(32);
+        let (reader_leg_switch_tx, mut reader_leg_switch_rx) =
+            mpsc::unbounded_channel::<ClientReaderLegSwitch>();
+        let (media_lane_epoch_tx, _) = watch::channel(1u64);
+        let initial_direct_network = peer.classify_direct_network(via_relay, transport_kind);
+        let initial_transport_snap = crate::p2p::path_manager::ActiveTransportSnapshot {
+            leg_id: 1,
+            addr: endpoint.to_owned(),
+            peer_addr: peer.addr,
+            local_ip: peer.local_ip,
+            via_relay,
+            via_proxy: peer.via_proxy,
+            is_lan_endpoint,
+            transport_kind,
+            direct_network: initial_direct_network,
+            effective_encryption_mode: selected_direct_cipher,
+        };
         let client = Arc::new(Self {
             addr: endpoint.to_owned(),
             peer,
             via_relay,
             is_lan_endpoint,
             e2ee_active: e2ee_tid.is_some(),
+            e2ee_transcript_id: e2ee_tid,
+            peer_welcome_flags: welcome_flags,
+            active_transport: crate::p2p::path_manager::ActiveTransportHandle::new(
+                initial_transport_snap,
+            ),
+            next_migration_leg_id: AtomicU64::new(2),
+            migration_lock: tokio::sync::Mutex::new(()),
+            reader_leg_switch_tx,
+            media_lane_epoch_tx: media_lane_epoch_tx.clone(),
+            weak_self: std::sync::OnceLock::new(),
+            last_rx_ms: Arc::clone(&last_rx_ms),
+            last_pong_or_ctrl_rx_ms: Arc::clone(&last_pong_or_ctrl_rx_ms),
             effective_encryption_mode: selected_direct_cipher,
             transport_kind,
             handshake_rtt_ms,
@@ -4981,7 +5184,7 @@ impl KrpRemoteClient {
             udp_active: Arc::clone(&udp_active),
             pure_tile_lite_active: Arc::new(AtomicBool::new(false)),
             viewer_sends_acks: Arc::clone(&viewer_sends_acks),
-            udp_fast_tx: udp_fast_tx.clone(),
+            udp_fast_tx: RwLock::new(udp_fast_tx.clone()),
             host_id,
             live_host_name: RwLock::new(host_name.clone()),
             host_info_rev: AtomicU64::new(0),
@@ -5051,6 +5254,11 @@ impl KrpRemoteClient {
             udp_orphan_pkts_count: AtomicU64::new(0),
             udp_no_progress_frames_count: AtomicU64::new(0),
             last_reliable_hover_sync_ms: AtomicU64::new(0),
+            last_mirrored_video_ack_ms: AtomicU64::new(0),
+            frames_since_mirrored_ack: AtomicU32::new(0),
+            udp_circuit_breaker: crate::p2p::subtransport::UdpEpochCircuitBreaker::new(
+                crate::p2p::env::NetworkEnvManager::global().current_epoch(),
+            ),
             pending_trailing_hover: Mutex::new(None),
             tcp_video_frames_rx: AtomicU64::new(0),
             last_tcp_video_rx_ms: AtomicU64::new(0),
@@ -5068,6 +5276,10 @@ impl KrpRemoteClient {
             active_cursor_capture: Mutex::new(None),
             active_host_cursor_hidden: Mutex::new(None),
             active_hybrid_gfx: Mutex::new(None),
+            active_preferred_codec: Mutex::new(None),
+            active_mic_uplink: Mutex::new(None),
+            active_lock_on_disconnect: Mutex::new(None),
+            active_attached_terminals: Mutex::new(HashMap::new()),
             auto_clipboard_enabled: AtomicBool::new(false),
             has_active_multitouch: AtomicBool::new(false),
             has_active_mouse_buttons: AtomicBool::new(false),
@@ -5075,10 +5287,13 @@ impl KrpRemoteClient {
             has_active_modifiers: AtomicBool::new(false),
             active_file_transfers: std::sync::atomic::AtomicUsize::new(0),
         });
+        let _ = client.weak_self.set(Arc::downgrade(&client));
 
         if let Some(ref udp_ep) = udp_fast_tx {
             let cli_bh = Arc::clone(&client);
             let mut dead_rx_bh = dead_tx.subscribe();
+            let mut epoch_rx_bh = media_lane_epoch_tx.subscribe();
+            let bound_epoch_bh = *epoch_rx_bh.borrow();
             tokio::spawn(async move {
                 // Dual-Mode UDP Blackhole Breaker:
                 // 1) Pre-activation one-way blackhole (`udp_active == false`, 0 frames).
@@ -5095,6 +5310,11 @@ impl KrpRemoteClient {
                 loop {
                     tokio::select! {
                         _ = dead_rx_bh.changed() => break,
+                        _ = epoch_rx_bh.changed() => {
+                            if *epoch_rx_bh.borrow() != bound_epoch_bh {
+                                break;
+                            }
+                        }
                         _ = check_tick.tick() => {
                             if !cli_bh.is_connected() {
                                 break;
@@ -5167,10 +5387,11 @@ impl KrpRemoteClient {
                                         sub_track.udp_video_stall_ticks = 0;
                                     } else {
                                         // Zero complete video frames have reassembled since UDP activated or stream resubscribed!
+                                        let bh_via_relay = cli_bh.active_via_relay();
                                         sub_track.udp_video_stall_ticks =
                                             sub_track.udp_video_stall_ticks.saturating_add(1);
                                         let required_ticks = pre_first_frame_stall_tick_limit(
-                                            cli_bh.via_relay,
+                                            bh_via_relay,
                                             demote_track.demote_round,
                                             last_frag_ms,
                                             tcp_frames_rx,
@@ -5186,7 +5407,7 @@ impl KrpRemoteClient {
                                         }
                                         if sub_track.udp_video_stall_ticks >= required_ticks {
                                             if should_suppress_relay_pre_frame0_udp_blackhole_demote(
-                                                cli_bh.via_relay,
+                                                bh_via_relay,
                                                 last_frag_ms,
                                                 tcp_frames_rx,
                                             ) {
@@ -5242,11 +5463,37 @@ impl KrpRemoteClient {
                                     }
                                 }
                                 if let Some(reason) = demote_reason {
+                                    if !crate::p2p::subtransport::allow_udp_video_demotion_to_reliable(
+                                        is_shared_udp_session,
+                                    ) {
+                                        // Hard invariant (`C4.2`): on pure `udp://` sessions, NEVER
+                                        // demote video into `UdpReliableStream` over the same UDP
+                                        // 4-tuple; request a fresh keyframe and keep KRP-UDP active!
+                                        sub_track.udp_video_stall_ticks = 0;
+                                        let _ = cli_bh.request_keyframe_with_loss_hint();
+                                        continue;
+                                    }
                                     sub_track.udp_video_stall_ticks = 0;
                                     preconfirm_demoted = true;
                                     preconfirm_no_idr_ticks = 0;
-                                    let (udp_demote_round, demoted_until) =
-                                        demote_track.on_demote(cli_bh.via_relay, now_ms);
+                                    let cur_ep =
+                                        crate::p2p::env::NetworkEnvManager::global().current_epoch();
+                                    let (breaker_tripped, sync_wire) = cli_bh
+                                        .udp_circuit_breaker
+                                        .record_demotion_and_encode_sync(
+                                            cur_ep,
+                                            0,
+                                            kuku_proto::UdpStateSyncFrame::REASON_SUSTAINED_LOSS_DEMOTE,
+                                        );
+                                    if !sync_wire.is_empty() {
+                                        let _ = cli_bh.high_tx.send(OutboundItem::Binary(sync_wire));
+                                    }
+                                    let bh_via_relay = cli_bh.active_via_relay();
+                                    let (udp_demote_round, mut demoted_until) =
+                                        demote_track.on_demote(bh_via_relay, now_ms);
+                                    if breaker_tripped {
+                                        demoted_until = now_ms.saturating_add(3_600_000);
+                                    }
                                     cli_bh.udp_demote_round.store(
                                         u32::from(udp_demote_round),
                                         Ordering::Relaxed,
@@ -5257,7 +5504,9 @@ impl KrpRemoteClient {
                                     );
                                     cli_bh.udp_active.store(false, Ordering::Relaxed);
                                     cli_bh.first_unanswered_req_ms.store(0, Ordering::Relaxed);
-                                    cli_bh.set_all_stores_striped_tcp_mode(multi_lane_relay);
+                                    cli_bh.set_all_stores_striped_tcp_mode(
+                                        multi_lane_relay && bh_via_relay,
+                                    );
                                     cli_bh.clear_all_stores_reasm_inflight();
                                     cli_bh.send_reliable_udp_demotion_signal();
                                     let host_ver =
@@ -5283,9 +5532,8 @@ impl KrpRemoteClient {
                                         kuku_proto::DiagLevel::Warn,
                                         "net.udp",
                                         &format!(
-                                            "{reason}; demoting UDP video to TCP (round={udp_demote_round} drought_streak={udp_demote_round} loss={loss_cnt} nack={nack_cnt} pli={pli_cnt} inflight_count={inflight_count} oldest_inflight_seq={oldest_inflight_seq} orphan_pkts={orphan_pkts} fec_recovered={fec_recovered} no_progress_frames={no_progress_frames} host_platform={} host_ver={host_ver} last_frag_ms={last_frag_ms} tcp_frames_rx={tcp_frames_rx} via_relay={})",
+                                            "{reason}; demoting UDP video to TCP (round={udp_demote_round} drought_streak={udp_demote_round} loss={loss_cnt} nack={nack_cnt} pli={pli_cnt} inflight_count={inflight_count} oldest_inflight_seq={oldest_inflight_seq} orphan_pkts={orphan_pkts} fec_recovered={fec_recovered} no_progress_frames={no_progress_frames} host_platform={} host_ver={host_ver} last_frag_ms={last_frag_ms} tcp_frames_rx={tcp_frames_rx} via_relay={bh_via_relay})",
                                             cli_bh.host_platform,
-                                            cli_bh.via_relay,
                                         ),
                                     );
                                 }
@@ -5310,21 +5558,27 @@ impl KrpRemoteClient {
                                 preconfirm_no_idr_ticks = 0;
                                 continue;
                             }
-                            if is_shared_udp_session && !preconfirm_demoted {
+                            if is_shared_udp_session
+                                && !preconfirm_demoted
+                                && crate::p2p::subtransport::allow_udp_video_demotion_to_reliable(
+                                    is_shared_udp_session,
+                                )
+                            {
                                 preconfirm_no_idr_ticks = preconfirm_no_idr_ticks.saturating_add(1);
+                                let bh_via_relay = cli_bh.active_via_relay();
                                 let last_frag_ms =
                                     cli_bh.last_udp_video_frag_rx_ms.load(Ordering::Relaxed);
                                 let tcp_frames_rx =
                                     cli_bh.tcp_video_frames_rx.load(Ordering::Relaxed);
                                 let required_ticks = pre_first_frame_stall_tick_limit(
-                                    cli_bh.via_relay,
+                                    bh_via_relay,
                                     demote_track.demote_round,
                                     last_frag_ms,
                                     tcp_frames_rx,
                                 );
                                 if preconfirm_no_idr_ticks >= required_ticks
                                     && !should_suppress_relay_pre_frame0_udp_blackhole_demote(
-                                        cli_bh.via_relay,
+                                        bh_via_relay,
                                         last_frag_ms,
                                         tcp_frames_rx,
                                     )
@@ -5333,7 +5587,7 @@ impl KrpRemoteClient {
                                     let now_ms =
                                         session_started_at.elapsed().as_millis().max(1) as u64;
                                     let (udp_demote_round, demoted_until) =
-                                        demote_track.on_demote(cli_bh.via_relay, now_ms);
+                                        demote_track.on_demote(bh_via_relay, now_ms);
                                     cli_bh.udp_demote_round.store(
                                         u32::from(udp_demote_round),
                                         Ordering::Relaxed,
@@ -5342,17 +5596,18 @@ impl KrpRemoteClient {
                                         .udp_video_demoted_until_ms
                                         .store(demoted_until, Ordering::Relaxed);
                                     cli_bh.first_unanswered_req_ms.store(0, Ordering::Relaxed);
-                                    cli_bh.set_all_stores_striped_tcp_mode(multi_lane_relay);
+                                    cli_bh.set_all_stores_striped_tcp_mode(
+                                        multi_lane_relay && bh_via_relay,
+                                    );
                                     cli_bh.clear_all_stores_reasm_inflight();
                                     cli_bh.send_reliable_udp_demotion_signal();
                                     kuku_proto::record_diag(
                                         kuku_proto::DiagLevel::Warn,
                                         "net.udp",
                                         &format!(
-                                            "pre-confirmed KRP-UDP produced no decodable initial frame after {}ms; demoting UDP video to reliable stream (round={udp_demote_round} host_platform={} via_relay={})",
+                                            "pre-confirmed KRP-UDP produced no decodable initial frame after {}ms; demoting UDP video to reliable stream (round={udp_demote_round} host_platform={} via_relay={bh_via_relay})",
                                             u64::from(preconfirm_no_idr_ticks) * 330,
                                             cli_bh.host_platform,
-                                            cli_bh.via_relay,
                                         ),
                                     );
                                 }
@@ -5366,7 +5621,7 @@ impl KrpRemoteClient {
                                 sub_track.strikes_for_sub += 1;
                                 // Throttle pre-first-frame PLI on relays to ~1.0s instead of 330ms
                                 // so Frame-0 IDR isn't multiplied across 3M–5M pipes (`docs/33` §4).
-                                if !cli_bh.via_relay || sub_track.strikes_for_sub % 3 == 0 {
+                                if !cli_bh.active_via_relay() || sub_track.strikes_for_sub % 3 == 0 {
                                     let act_ms = cli_bh.udp_activated_at_ms.load(Ordering::Relaxed);
                                     let baseline_ms = act_ms.max(sub_ms);
                                     let last_frag_ms =
@@ -5394,6 +5649,10 @@ impl KrpRemoteClient {
             let mut rebind_rx_probe = udp_ep.rebind_tx.subscribe();
             let cli_probe = Arc::clone(&client);
             let mut dead_rx_probe = dead_tx.subscribe();
+            let mut epoch_rx_probe = media_lane_epoch_tx.subscribe();
+            let bound_epoch_probe = *epoch_rx_probe.borrow();
+            let mut epoch_rx_udp = media_lane_epoch_tx.subscribe();
+            let bound_epoch_udp = *epoch_rx_udp.borrow();
             let last_rx_udp = Arc::clone(&last_rx_ms);
             tokio::spawn(async move {
                 let mut bind_seq = 1u64;
@@ -5463,6 +5722,11 @@ impl KrpRemoteClient {
                 loop {
                     tokio::select! {
                         _ = dead_rx_probe.changed() => break,
+                        _ = epoch_rx_probe.changed() => {
+                            if *epoch_rx_probe.borrow() != bound_epoch_probe {
+                                break;
+                            }
+                        }
                         changed = rebind_rx_probe.changed() => {
                             if changed.is_err() || !cli_probe.is_connected() {
                                 break;
@@ -5512,7 +5776,7 @@ impl KrpRemoteClient {
                                 unactivated_ticks = unactivated_ticks.saturating_add(1);
                                 if !logged_lan_udp_inactive
                                     && unactivated_ticks >= 3
-                                    && !cli_probe.via_relay
+                                    && !cli_probe.active_via_relay()
                                     && cli_probe.udp_activated_at_ms.load(Ordering::Relaxed) == 0
                                     && cli_probe
                                         .udp_video_demoted_until_ms
@@ -5558,8 +5822,8 @@ impl KrpRemoteClient {
                                     )
                                     && !should_skip_udp_rebind(demoted_until, now_ms)
                                 {
-                                    let prefer_phys =
-                                        !cli_probe.via_relay && ((unactivated_ticks / 4) % 2 == 1);
+                                    let prefer_phys = !cli_probe.active_via_relay()
+                                        && ((unactivated_ticks / 4) % 2 == 1);
                                     if act_ms == 0 {
                                         probe_unact_rebinds = probe_unact_rebinds.saturating_add(1);
                                     }
@@ -5603,29 +5867,40 @@ impl KrpRemoteClient {
                                     continue;
                                 }
                             }
-                            let now_us = session_started_at.elapsed().as_micros() as u64;
-                            if let Ok(probe) = crate::udp_fast::seal_client_probe_with_rx_state(
-                                &ep_probe.cipher,
-                                now_us,
-                                rx_ok,
-                            ) {
-                                if ep_probe.send_dgram(&sock_probe, &probe).await.is_ok() {
-                                    if let Some(ref m) = ep_probe.relay_meter {
-                                        m.tx_bytes.fetch_add(probe.len() as u64, Ordering::Relaxed);
-                                    }
-                                } else {
-                                    let act_ms =
-                                        cli_probe.udp_activated_at_ms.load(Ordering::Relaxed);
-                                    if should_attempt_udp_rebind(
-                                        act_ms,
-                                        probe_unact_rebinds,
-                                        reliable_active,
-                                    ) {
-                                        if act_ms == 0 {
-                                            probe_unact_rebinds =
-                                                probe_unact_rebinds.saturating_add(1);
+                            let burst_n = if !rx_ok
+                                && cli_probe.udp_demote_round.load(Ordering::Relaxed) > 0
+                            {
+                                crate::p2p::subtransport::FULL_MTU_BURST_PROBE_COUNT
+                            } else {
+                                1
+                            };
+                            for _ in 0..burst_n {
+                                let now_us = session_started_at.elapsed().as_micros() as u64;
+                                if let Ok(probe) = crate::udp_fast::seal_client_probe_with_rx_state(
+                                    &ep_probe.cipher,
+                                    now_us,
+                                    rx_ok,
+                                ) {
+                                    if ep_probe.send_dgram(&sock_probe, &probe).await.is_ok() {
+                                        if let Some(ref m) = ep_probe.relay_meter {
+                                            m.tx_bytes
+                                                .fetch_add(probe.len() as u64, Ordering::Relaxed);
                                         }
-                                        cli_probe.rebind_udp_fast_path();
+                                    } else {
+                                        let act_ms =
+                                            cli_probe.udp_activated_at_ms.load(Ordering::Relaxed);
+                                        if should_attempt_udp_rebind(
+                                            act_ms,
+                                            probe_unact_rebinds,
+                                            reliable_active,
+                                        ) {
+                                            if act_ms == 0 {
+                                                probe_unact_rebinds =
+                                                    probe_unact_rebinds.saturating_add(1);
+                                            }
+                                            cli_probe.rebind_udp_fast_path();
+                                        }
+                                        break;
                                     }
                                 }
                             }
@@ -5737,16 +6012,30 @@ impl KrpRemoteClient {
                     )
                     .await;
                 }
+                let mtu_burst_tracker =
+                    Mutex::new(crate::p2p::subtransport::MtuBurstProbeTracker::new());
                 let last_probe_ack_confirm_ms = std::sync::atomic::AtomicU64::new(0);
                 let loss_pli_streak = AtomicU8::new(0);
                 let try_activate_udp = |is_confirmed_video_pkt: bool,
                                         cur_mono_ms: u64,
                                         demoted_until: u64,
                                         cur_sock: &Arc<tokio::net::UdpSocket>| {
+                    let cur_net_ep =
+                        crate::p2p::env::NetworkEnvManager::global().current_epoch();
+                    if !cli_udp.udp_circuit_breaker.is_udp_permitted(cur_net_ep) {
+                        return;
+                    }
                     let act_ms = cli_udp.udp_activated_at_ms.load(Ordering::Relaxed);
                     let last_v_ms = cli_udp.last_udp_video_rx_ms.load(Ordering::Relaxed);
                     let last_tcp_v_ms = cli_udp.last_tcp_video_rx_ms.load(Ordering::Relaxed);
                     let demote_round = cli_udp.udp_demote_round.load(Ordering::Relaxed);
+                    let burst_verified = mtu_burst_tracker
+                        .lock()
+                        .ok()
+                        .is_some_and(|t| t.is_verified_for_round(demote_round));
+                    if demote_round > 0 && !is_confirmed_video_pkt && !burst_verified {
+                        return;
+                    }
                     let newly_activated = if can_activate_udp_on_packet(
                         is_confirmed_video_pkt,
                         cur_mono_ms,
@@ -5842,6 +6131,15 @@ impl KrpRemoteClient {
                                 | crate::udp_fast::UDP_PKT_VIDEO_FEC_PARITY
                         );
                         let demote_round = cli_udp.udp_demote_round.load(Ordering::Relaxed);
+                        if kind == crate::udp_fast::UDP_PKT_PROBE_ACK
+                            && let Ok(mut bt) = mtu_burst_tracker.lock()
+                        {
+                            let _ = bt.record_probe_ack_and_check_ready(
+                                demote_round,
+                                demote_round > 0,
+                                Instant::now(),
+                            );
+                        }
                         // After a prior UDP demotion (`demote_round >= 1`), a single stray or
                         // orphan fragment must NOT immediately flip `udp_active = true`, clear
                         // `striped_tcp_mode`, or send `rx_confirmed = true`. Defer promotion until
@@ -5866,7 +6164,7 @@ impl KrpRemoteClient {
                                     let rtt = rtt_filter.record_rtt_us(cur_us - sent_us);
                                     if should_udp_probe_ack_write_live_rtt(
                                         udp_active_now,
-                                        cli_udp.via_relay,
+                                        cli_udp.active_via_relay(),
                                         demoted_until,
                                         cur_mono_ms,
                                         last_udp_v_ms,
@@ -6093,6 +6391,11 @@ impl KrpRemoteClient {
                 loop {
                     tokio::select! {
                         _ = dead_rx_udp.changed() => break,
+                        _ = epoch_rx_udp.changed() => {
+                            if *epoch_rx_udp.borrow() != bound_epoch_udp {
+                                break;
+                            }
+                        }
                         changed = rebind_rx_reader.changed() => {
                             if changed.is_err() {
                                 break;
@@ -6392,6 +6695,8 @@ impl KrpRemoteClient {
                 };
                 let cli_media = Arc::clone(&client);
                 let mut dead_rx_media = dead_tx.subscribe();
+                let mut epoch_rx_media = media_lane_epoch_tx.subscribe();
+                let bound_epoch = *epoch_rx_media.borrow_and_update();
                 let last_rx_media = Arc::clone(&last_rx_ms);
                 tokio::spawn(async move {
                     let Ok(Ok((m_stream, mut m_rx_buf, _))) = tokio::time::timeout(
@@ -6402,6 +6707,9 @@ impl KrpRemoteClient {
                     else {
                         return;
                     };
+                    if *epoch_rx_media.borrow() != bound_epoch {
+                        return;
+                    }
                     let (mut m_reader, mut m_writer) = tokio::io::split(m_stream);
                     if write_ws_frame(&mut m_writer, 0x2, &cbind, true)
                         .await
@@ -6446,13 +6754,21 @@ impl KrpRemoteClient {
                     })
                     .await
                     .unwrap_or(false);
-                    if !verified {
+                    if !verified || *epoch_rx_media.borrow() != bound_epoch {
                         return;
                     }
 
                     let mut saw_host_ping = false;
                     loop {
                         loop {
+                            if *epoch_rx_media.borrow() != bound_epoch {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(250),
+                                    write_ws_frame(&mut m_writer, 0x8, &[], true),
+                                )
+                                .await;
+                                return;
+                            }
                             let raw_f = match try_pop_ws_frame_stateful(&mut m_rx_buf, &mut m_frag) {
                                 Ok(Some(f)) => f,
                                 Ok(None) => break,
@@ -6494,6 +6810,16 @@ impl KrpRemoteClient {
                         }
                         tokio::select! {
                             biased;
+                            _ = epoch_rx_media.changed() => {
+                                if *epoch_rx_media.borrow() != bound_epoch {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(400),
+                                        write_ws_frame(&mut m_writer, 0x8, &[], true),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                            }
                             _ = dead_rx_media.changed() => {
                                 if *dead_rx_media.borrow() {
                                     let _ = tokio::time::timeout(
@@ -6538,9 +6864,173 @@ impl KrpRemoteClient {
                     }
                 });
             }
+        } else if !via_relay
+            && !is_shared_udp_session
+            && (welcome_flags & kuku_proto::KRP_HELLO_FLAG_DIRECT_MULTI_LANE) != 0
+            && let Some(tid) = e2ee_tid
+            && let Some(direct_sa) = client.peer.addr
+            && let Ok((cbind, expected_hbind, _, mut media_rx_cipher)) =
+                crate::e2ee::derive_media_lane_ciphers(&tid, 0)
+        {
+            // Negotiated Direct TCP `/krp/__media` dual-lane (`KRP_HELLO_FLAG_DIRECT_MULTI_LANE`):
+            // isolates TCP fallback video onto a second authenticated direct TCP socket so control
+            // RPCs, terminal, file transfers, and TCP port mapping experience 0 HOL stall!
+            let media_url = format!("ws://{direct_sa}/krp/__media");
+            let cli_media = Arc::clone(&client);
+            let mut dead_rx_media = dead_tx.subscribe();
+            let mut epoch_rx_media = media_lane_epoch_tx.subscribe();
+            let bound_epoch = *epoch_rx_media.borrow();
+            let last_rx_media = Arc::clone(&last_rx_ms);
+            let last_ctrl_media = Arc::clone(&last_pong_or_ctrl_rx_ms);
+            tokio::spawn(async move {
+                let Ok(Ok((m_stream, mut m_rx_buf, _))) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    client_ws_connect_with_caps(&media_url, "/krp/__media"),
+                )
+                .await
+                else {
+                    return;
+                };
+                let (mut m_reader, mut m_writer) = tokio::io::split(m_stream);
+                if write_ws_frame(&mut m_writer, 0x2, &cbind, true)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut m_frag: Option<(u8, Vec<u8>)> = None;
+                let mut m_chunk = vec![0u8; 65_536];
+                let verified = tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        while let Ok(Some(f)) =
+                            try_pop_ws_frame_stateful(&mut m_rx_buf, &mut m_frag)
+                        {
+                            match f {
+                                WsFrame::Binary(b) => {
+                                    return crate::e2ee::constant_time_eq_34(&b, &expected_hbind);
+                                }
+                                WsFrame::Ping(p) => {
+                                    if write_ws_frame(&mut m_writer, 0xA, &p, true)
+                                        .await
+                                        .is_err()
+                                    {
+                                        return false;
+                                    }
+                                }
+                                WsFrame::Close(_) => return false,
+                                _ => {}
+                            }
+                        }
+                        let Ok(n) = m_reader.read(&mut m_chunk).await else {
+                            return false;
+                        };
+                        if n == 0 {
+                            return false;
+                        }
+                        m_rx_buf.extend_from_slice(&m_chunk[..n]);
+                    }
+                })
+                .await
+                .unwrap_or(false);
+                if !verified {
+                    return;
+                }
+                loop {
+                    loop {
+                        let raw_f = match try_pop_ws_frame_stateful(&mut m_rx_buf, &mut m_frag) {
+                            Ok(Some(f)) => f,
+                            Ok(None) => break,
+                            Err(_) => return,
+                        };
+                        let now_ms = session_started_at.elapsed().as_millis() as u64;
+                        last_rx_media.store(now_ms, Ordering::Relaxed);
+                        match raw_f {
+                            WsFrame::Close(_) => return,
+                            WsFrame::Ping(p) => {
+                                last_ctrl_media.store(now_ms, Ordering::Relaxed);
+                                if write_ws_frame(&mut m_writer, 0xA, &p, true)
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            WsFrame::Binary(mut sealed) => {
+                                let Ok((inner_op, plain)) =
+                                    media_rx_cipher.open_full_in_place(&mut sealed)
+                                else {
+                                    return;
+                                };
+                                last_ctrl_media.store(now_ms, Ordering::Relaxed);
+                                if inner_op == crate::e2ee::E2EE_INNER_BINARY
+                                    && plain.first() == Some(&OP_VIDEO_FRAME)
+                                {
+                                    cli_media.record_reliable_stream_video_frame();
+                                    ingest_inbound_video_packet(&cli_media, plain);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = epoch_rx_media.changed() => {
+                            if *epoch_rx_media.borrow() != bound_epoch {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(400),
+                                    write_ws_frame(&mut m_writer, 0x8, &[], true),
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                        _ = dead_rx_media.changed() => {
+                            if *dead_rx_media.borrow() {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(500),
+                                    write_ws_frame(&mut m_writer, 0x8, &[], true),
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                        r = m_reader.read(&mut m_chunk) => {
+                            match r {
+                                Ok(n) if n > 0 => m_rx_buf.extend_from_slice(&m_chunk[..n]),
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+            });
         }
         tokio::spawn(async move {
+            let mut current_reader_leg_id: u64 = 1;
+            let mut saw_host_commit_leg_id: u64 = 1;
+            let mut pending_leg_switch: Option<ClientReaderLegSwitch> = None;
+            let mut pending_leg_deadline: Option<tokio::time::Instant> = None;
+            let mut pending_leg_old_eof = false;
             loop {
+                if let Some(ref sw) = pending_leg_switch {
+                    let ready = saw_host_commit_leg_id >= sw.leg_id
+                        || pending_leg_old_eof
+                        || pending_leg_deadline
+                            .is_some_and(|dl| tokio::time::Instant::now() >= dl);
+                    if ready && let Some(sw) = pending_leg_switch.take() {
+                        pending_leg_deadline = None;
+                        pending_leg_old_eof = false;
+                        current_reader_leg_id = sw.leg_id;
+                        saw_host_commit_leg_id = saw_host_commit_leg_id.max(sw.leg_id);
+                        reader = sw.reader;
+                        rx_buf = sw.rx_buf;
+                        rx_frag = sw.rx_frag;
+                        e2ee_rx = Some(sw.e2ee_rx);
+                        let now_ms = session_started_at.elapsed().as_millis() as u64;
+                        last_rx_r.store(now_ms, Ordering::Relaxed);
+                        last_pong_or_ctrl_r.store(now_ms, Ordering::Relaxed);
+                        let _ = sw.switched_tx.send(());
+                    }
+                }
                 loop {
                     let raw_ws_frame = match try_pop_ws_frame_stateful(&mut rx_buf, &mut rx_frag) {
                         Ok(Some(f)) => f,
@@ -6568,6 +7058,10 @@ impl KrpRemoteClient {
                     let mut frame_is_full_aead = true;
                     let ws_payload = match raw_ws_frame {
                         WsFrame::Close(_) => {
+                            if pending_leg_switch.is_some() {
+                                pending_leg_old_eof = true;
+                                break;
+                            }
                             client_reader.connected.store(false, Ordering::SeqCst);
                             let _ = client_reader.close_local_port_forward(None);
                             client_reader.abort_all_tunnel_streams();
@@ -6594,7 +7088,7 @@ impl KrpRemoteClient {
                                     .load(Ordering::Relaxed);
                                 let ws_owns_live_rtt = !should_udp_probe_ack_write_live_rtt(
                                     client_reader.udp_active.load(Ordering::Relaxed),
-                                    client_reader.via_relay,
+                                    client_reader.active_via_relay(),
                                     demoted_until_ms,
                                     now_ms,
                                     client_reader.last_udp_video_rx_ms.load(Ordering::Relaxed),
@@ -6640,6 +7134,13 @@ impl KrpRemoteClient {
                                     return;
                                 };
                                 frame_is_full_aead = is_full_aead;
+                                // Refresh active liveness watermark on EVERY cryptographically
+                                // verified E2EE frame (`C6.1`) so sustained file/portmap/video
+                                // streams never trigger false 12s `active ping/pong liveness timeout`!
+                                last_pong_or_ctrl_r.store(
+                                    session_started_at.elapsed().as_millis() as u64,
+                                    Ordering::Relaxed,
+                                );
                                 match inner_op {
                                     crate::e2ee::E2EE_INNER_TEXT => match std::str::from_utf8(plain) {
                                         Ok(s) => ClientInboundDecrypted::Text(s),
@@ -6740,12 +7241,24 @@ impl KrpRemoteClient {
                                     return;
                                 }
                                 if let Ok((term_num, stream_offset, raw)) = decode_term_data(bin) {
+                                    let next_off = stream_offset.saturating_add(raw.len() as u64);
                                     if let Ok(mut map) = client_reader.term_rx_buffers.lock() {
                                         let q = map.entry(term_num).or_default();
                                         if q.len() >= 1024 {
                                             q.pop_front();
                                         }
                                         q.push_back((stream_offset, raw.to_vec()));
+                                    }
+                                    if let Ok(mut att) =
+                                        client_reader.active_attached_terminals.lock()
+                                    {
+                                        for entry in att.values_mut() {
+                                            if entry.term_num == term_num
+                                                && next_off > entry.last_offset
+                                            {
+                                                entry.last_offset = next_off;
+                                            }
+                                        }
                                     }
                                     client_reader
                                         .term_notify
@@ -6825,6 +7338,75 @@ impl KrpRemoteClient {
                                     return;
                                 }
                                 if let Ok(ext_pkt) = kuku_proto::KrpBinaryExtPacket::decode(bin) {
+                                    if ext_pkt.ext_id == kuku_proto::EXT_ID_UDP_STATE_SYNC_V1
+                                        && let Ok(sync) =
+                                            kuku_proto::UdpStateSyncFrame::decode_payload(
+                                                &ext_pkt.payload,
+                                            )
+                                    {
+                                        let cur_ep =
+                                            crate::p2p::env::NetworkEnvManager::global()
+                                                .current_epoch();
+                                        let (peer_demoted, tripped) = client_reader
+                                            .udp_circuit_breaker
+                                            .apply_peer_sync_state(cur_ep, &sync);
+                                        let is_udp_only_leg =
+                                            client_reader.active_addr().starts_with("udp://");
+                                        if peer_demoted
+                                            && crate::p2p::subtransport::allow_udp_video_demotion_to_reliable(
+                                                is_udp_only_leg,
+                                            )
+                                        {
+                                            let now_ms = client_reader
+                                                .session_started_at
+                                                .elapsed()
+                                                .as_millis()
+                                                .max(1)
+                                                as u64;
+                                            let cooldown_ms =
+                                                if tripped { 3_600_000 } else { 5_000 };
+                                            client_reader.udp_video_demoted_until_ms.fetch_max(
+                                                now_ms.saturating_add(cooldown_ms),
+                                                Ordering::Relaxed,
+                                            );
+                                            client_reader
+                                                .udp_active
+                                                .store(false, Ordering::Relaxed);
+                                            client_reader.clear_all_stores_reasm_inflight();
+                                            if client_reader.is_stream_subscribed() {
+                                                let _ = client_reader.request_keyframe();
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    if ext_pkt.ext_id == kuku_proto::EXT_ID_PATH_COMMIT_V1
+                                        && let Some(tid) = client_reader.e2ee_transcript_id
+                                        && let Ok(commit) =
+                                            kuku_proto::PathCommitFrame::decode_payload(
+                                                &ext_pkt.payload,
+                                            )
+                                        && commit.verify(&tid)
+                                    {
+                                        saw_host_commit_leg_id =
+                                            saw_host_commit_leg_id.max(commit.new_leg_id);
+                                        if commit.new_leg_id > current_reader_leg_id {
+                                            if pending_leg_switch.is_none()
+                                                && let Ok(sw) = reader_leg_switch_rx.try_recv()
+                                                && sw.leg_id > current_reader_leg_id
+                                            {
+                                                pending_leg_deadline = Some(
+                                                    tokio::time::Instant::now()
+                                                        + crate::p2p::path_manager::compute_old_leg_commit_drain_timeout(
+                                                            client_reader.live_rtt_ms(),
+                                                        ),
+                                                );
+                                                pending_leg_old_eof = false;
+                                                pending_leg_switch = Some(sw);
+                                            }
+                                            break;
+                                        }
+                                        continue;
+                                    }
                                     let is_tile = (ext_pkt.ext_id
                                         == kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V1
                                         && ext_pkt.payload.len() >= 14)
@@ -6931,8 +7513,9 @@ impl KrpRemoteClient {
                                     message,
                                 } = msg
                                 {
+                                    let active_reader_addr = client_reader.active_addr();
                                     clear_cached_reconnect_ticket(
-                                        &client_reader.addr,
+                                        &active_reader_addr,
                                         &client_reader.host_id,
                                     );
                                     client_reader.kicked_by_host.store(true, Ordering::SeqCst);
@@ -7273,6 +7856,14 @@ impl KrpRemoteClient {
                     }
                 }
 
+                if pending_leg_switch.is_some()
+                    && (saw_host_commit_leg_id
+                        >= pending_leg_switch.as_ref().map_or(u64::MAX, |s| s.leg_id)
+                        || pending_leg_old_eof)
+                {
+                    continue;
+                }
+
                 let read_step = tokio::select! {
                     biased;
                     _ = dead_rx_r.changed() => {
@@ -7282,10 +7873,41 @@ impl KrpRemoteClient {
                             Ok(None)
                         }
                     }
+                    sw = reader_leg_switch_rx.recv(), if pending_leg_switch.is_none() => {
+                        if let Some(sw) = sw
+                            && sw.leg_id > current_reader_leg_id
+                        {
+                            let drain_wait =
+                                crate::p2p::path_manager::compute_old_leg_commit_drain_timeout(
+                                    client_reader.live_rtt_ms(),
+                                );
+                            pending_leg_deadline =
+                                Some(tokio::time::Instant::now() + drain_wait);
+                            pending_leg_old_eof = false;
+                            pending_leg_switch = Some(sw);
+                        }
+                        Ok(None)
+                    }
+                    _ = async {
+                        match pending_leg_deadline {
+                            Some(dl) => tokio::time::sleep_until(dl).await,
+                            None => std::future::pending().await,
+                        }
+                    }, if pending_leg_switch.is_some() => {
+                        Ok(None)
+                    }
                     r = tokio::time::timeout(Duration::from_secs(11), reader.read(&mut chunk)) => {
                         match r {
                             Ok(Ok(n)) if n > 0 => Ok(Some(n)),
+                            Ok(_) if pending_leg_switch.is_some() => {
+                                pending_leg_old_eof = true;
+                                Ok(None)
+                            }
                             Ok(_) => Err(()),
+                            Err(_) if pending_leg_switch.is_some() => {
+                                pending_leg_old_eof = true;
+                                Ok(None)
+                            }
                             Err(_) => {
                                 let now_ms = session_started_at.elapsed().as_millis() as u64;
                                 let seen_ms = last_rx_r.load(Ordering::Relaxed);
@@ -7339,9 +7961,64 @@ impl KrpRemoteClient {
     /// Returns `true` when this direct session resolved to a host-local/RFC1918/ULA/link-local LAN IP
     /// (including mDNS `.local` and NetBIOS/DNS LAN hostnames).
     pub fn is_lan_direct(&self) -> bool {
-        !self.via_relay
-            && (self.is_lan_endpoint
-                || crate::discovery::is_endpoint_on_local_lan(&self.addr, false))
+        let snap = self.active_transport.snapshot();
+        !snap.via_relay
+            && (snap.is_lan_endpoint
+                || crate::discovery::is_endpoint_on_local_lan(&snap.addr, false))
+    }
+
+    /// Returns `true` when both endpoints negotiated zero-disconnect in-session transport leg
+    /// migration (`KRP_HELLO_FLAG_INBAND_PATH_MIGRATION`).
+    #[inline]
+    pub fn supports_inband_path_migration(&self) -> bool {
+        (self.peer_welcome_flags & kuku_proto::KRP_HELLO_FLAG_INBAND_PATH_MIGRATION) != 0
+            && self.e2ee_transcript_id.is_some()
+    }
+
+    /// Returns a coherent snapshot of the currently active transport leg.
+    #[inline]
+    pub fn active_transport_snapshot(&self) -> crate::p2p::path_manager::ActiveTransportSnapshot {
+        self.active_transport.snapshot()
+    }
+
+    #[inline]
+    pub fn active_addr(&self) -> String {
+        self.active_transport.snapshot().addr
+    }
+
+    #[inline]
+    pub fn active_transport_kind(&self) -> TransportPathKind {
+        self.active_transport.snapshot().transport_kind
+    }
+
+    #[inline]
+    pub fn active_via_relay(&self) -> bool {
+        self.active_transport.snapshot().via_relay
+    }
+
+    #[inline]
+    pub fn active_direct_network(&self) -> Option<DirectNetwork> {
+        self.direct_network()
+    }
+
+    #[inline]
+    pub fn active_effective_encryption_mode(&self) -> kuku_proto::DirectCipherMode {
+        self.active_transport.snapshot().effective_encryption_mode
+    }
+
+    #[inline]
+    pub fn active_leg_id(&self) -> u64 {
+        self.active_transport.snapshot().leg_id
+    }
+
+    /// Subscribes to live in-session transport leg updates (`< 1ms` notification on cutover).
+    pub fn subscribe_transport_leg_updates(&self) -> watch::Receiver<u64> {
+        self.active_transport.subscribe()
+    }
+
+    #[inline]
+    fn current_udp_fast_tx(&self) -> Option<Arc<UdpFastEndpoint>> {
+        self.udp_fast_tx.read().ok().and_then(|g| g.clone())
     }
 
     /// Marks whether cloud locality detected distinct WAN egress IPs for controller and host,
@@ -7362,7 +8039,8 @@ impl KrpRemoteClient {
     /// Returns a concise, PII-free single-line diagnostic summary of the session's transport
     /// and UDP media health (suitable for disconnect / feedback telemetry logs).
     pub fn session_media_diag_summary(&self) -> String {
-        let net = if self.via_relay || self.transport_kind != TransportPathKind::DirectP2p {
+        let snap = self.active_transport.snapshot();
+        let net = if snap.via_relay || snap.transport_kind != TransportPathKind::DirectP2p {
             "relay"
         } else {
             self.direct_network().map_or("other", DirectNetwork::as_str)
@@ -7379,8 +8057,7 @@ impl KrpRemoteClient {
             self.udp_orphan_pkts_count.load(Ordering::Relaxed),
             self.udp_no_progress_frames_count.load(Ordering::Relaxed),
             self.tcp_video_frames_rx.load(Ordering::Relaxed),
-            self.peer
-                .local_ip
+            snap.local_ip
                 .is_some_and(crate::discovery::is_local_tun_interface_ip),
         )
     }
@@ -7392,29 +8069,42 @@ impl KrpRemoteClient {
 
     /// Returns the resolved remote socket address observed at transport connect time, if any.
     pub fn resolved_peer_addr(&self) -> Option<std::net::SocketAddr> {
-        self.peer.addr
+        self.active_transport.snapshot().peer_addr
     }
 
     /// Recheck the socket peer against current interfaces for the controller HUD.
     /// With HTTP CONNECT the socket terminates at the proxy, so its IP cannot
     /// establish the remote host's network.
     pub fn direct_network(&self) -> Option<DirectNetwork> {
-        self.peer
-            .classify_direct_network(self.via_relay, self.transport_kind)
+        let snap = self.active_transport.snapshot();
+        if snap.leg_id == 1 {
+            return self
+                .peer
+                .classify_direct_network(snap.via_relay, snap.transport_kind);
+        }
+        let temp_peer = ConnectedPeer {
+            addr: snap.peer_addr,
+            local_ip: snap.local_ip,
+            via_proxy: snap.via_proxy,
+            peer_different_wan: AtomicBool::new(false),
+            peer_same_wan: AtomicBool::new(snap.is_lan_endpoint),
+        };
+        temp_peer.classify_direct_network(snap.via_relay, snap.transport_kind)
     }
 
     /// Returns `true` when this session runs over local physical LAN (excluding Official/Self-Hosted
     /// Relays, `100.64.0.0/10` CGNAT, and `fd7a:115c::/32` SD-WAN overlays, while honoring both
     /// resolved LAN hostnames and same-`/64` on-link Global IPv6).
     pub fn is_local_lan_session(&self) -> bool {
-        let via_relay = self.transport_kind != TransportPathKind::DirectP2p || self.via_relay;
+        let snap = self.active_transport.snapshot();
+        let via_relay = snap.transport_kind != TransportPathKind::DirectP2p || snap.via_relay;
         if via_relay {
             return false;
         }
-        if crate::discovery::is_endpoint_on_local_lan(&self.addr, false) {
+        if crate::discovery::is_endpoint_on_local_lan(&snap.addr, false) {
             return true;
         }
-        self.is_lan_endpoint && !self.addr.to_ascii_lowercase().contains("fd7a:115c:")
+        snap.is_lan_endpoint && !snap.addr.to_ascii_lowercase().contains("fd7a:115c:")
     }
 
     fn set_all_stores_striped_tcp_mode(&self, striped: bool) {
@@ -7462,7 +8152,9 @@ impl KrpRemoteClient {
             return Some(Arc::clone(existing));
         }
         let store = Arc::new(LatestRemoteFrameStore::default());
-        store.set_striped_tcp_mode(self.multi_lane_relay && !self.is_udp_active());
+        store.set_striped_tcp_mode(
+            self.multi_lane_relay && self.active_via_relay() && !self.is_udp_active(),
+        );
         guard.insert(slot, Arc::clone(&store));
         Some(store)
     }
@@ -7521,10 +8213,11 @@ impl KrpRemoteClient {
     }
 
     fn local_direct_udp_port(&self) -> Option<u16> {
-        if self.via_relay || self.addr.trim().starts_with("udp://") {
+        let snap = self.active_transport.snapshot();
+        if snap.via_relay || snap.addr.trim().starts_with("udp://") {
             return None;
         }
-        let ep = self.udp_fast_tx.as_ref()?;
+        let ep = self.current_udp_fast_tx()?;
         if ep.is_shared_mux {
             return None;
         }
@@ -7538,13 +8231,14 @@ impl KrpRemoteClient {
     }
 
     fn trigger_post_subscribe_udp_probe(&self) {
-        if self.via_relay
-            || self.addr.trim().starts_with("udp://")
+        let snap = self.active_transport.snapshot();
+        if snap.via_relay
+            || snap.addr.trim().starts_with("udp://")
             || self.udp_active.load(Ordering::Relaxed)
         {
             return;
         }
-        let Some(ep) = self.udp_fast_tx.as_ref().map(Arc::clone) else {
+        let Some(ep) = self.current_udp_fast_tx() else {
             return;
         };
         if ep.is_shared_mux {
@@ -7595,6 +8289,12 @@ impl KrpRemoteClient {
             accepted_codecs.push(VideoFrameCodec::H264Yuv444Dual);
         }
         let wire_pref = preferred_codec.filter(|p| !matches!(p, kuku_proto::PreferredVideoCodec::Auto));
+        if matches!(slot, None | Some(0))
+            && let Some(pref) = preferred_codec
+            && let Ok(mut g) = self.active_preferred_codec.lock()
+        {
+            *g = Some(pref);
+        }
         let client_udp_port = self.local_direct_udp_port();
         match slot {
             None | Some(0) => {
@@ -7611,7 +8311,7 @@ impl KrpRemoteClient {
                 let expects_hw = accepted_codecs.iter().any(|c| c.is_compressed_bitstream());
                 self.frames.prepare_for_resubscribe(expects_hw);
                 let is_lan_or_private = self.is_local_lan_session()
-                    || self.transport_kind == TransportPathKind::SelfHostedRelay;
+                    || self.active_transport_kind() == TransportPathKind::SelfHostedRelay;
                 let clamped_fps = self
                     .cached_policy()
                     .effective_fps(max_fps, is_lan_or_private);
@@ -7690,7 +8390,7 @@ impl KrpRemoteClient {
                     self.frames.prepare_for_resubscribe(expects_hw);
                 }
                 let is_lan_or_private = self.is_local_lan_session()
-                    || self.transport_kind == TransportPathKind::SelfHostedRelay;
+                    || self.active_transport_kind() == TransportPathKind::SelfHostedRelay;
                 let clamped_fps = self
                     .cached_policy()
                     .effective_fps(max_fps, is_lan_or_private);
@@ -7874,6 +8574,14 @@ impl KrpRemoteClient {
         self.udp_active.load(Ordering::Relaxed)
     }
 
+    pub fn has_udp_fast_endpoint(&self) -> bool {
+        self.udp_fast_tx.read().ok().is_some_and(|g| g.is_some())
+    }
+
+    pub fn reliable_stream_video_frames_rx(&self) -> u64 {
+        self.tcp_video_frames_rx.load(Ordering::Relaxed)
+    }
+
     pub fn pipeline_telemetry(&self) -> ClientPipelineTelemetry {
         let host_telem = self
             .latest_qos_telemetry
@@ -7933,10 +8641,10 @@ impl KrpRemoteClient {
         if !self.is_connected() || should_skip_udp_rebind(demoted_until, now_ms) {
             return false;
         }
-        let Some(ref ep) = self.udp_fast_tx else {
+        let Some(ep) = self.current_udp_fast_tx() else {
             return false;
         };
-        if self.addr.trim().starts_with("udp://") || ep.is_shared_mux {
+        if self.active_addr().trim().starts_with("udp://") || ep.is_shared_mux {
             ep.rebind_tx.send_modify(|v| *v = v.wrapping_add(1));
             return true;
         }
@@ -7966,7 +8674,7 @@ impl KrpRemoteClient {
         if !self.udp_active.load(Ordering::Relaxed) {
             return false;
         }
-        let Some(ref ep) = self.udp_fast_tx else {
+        let Some(ep) = self.current_udp_fast_tx() else {
             return false;
         };
         let Ok(dgram) = crate::udp_fast::seal_client_input_or_ack(&ep.cipher, raw) else {
@@ -8010,7 +8718,7 @@ impl KrpRemoteClient {
         let encoded = packet.encode();
         if is_pure_hover
             && can_use_udp_fast_path_for_hover(
-                self.transport_kind,
+                self.active_transport_kind(),
                 self.udp_active.load(Ordering::Relaxed),
                 self.udp_video_demoted_until_ms.load(Ordering::Relaxed),
                 now_ms,
@@ -8156,7 +8864,7 @@ impl KrpRemoteClient {
         let expects_hw = accepted_codecs.iter().any(|c| c.is_compressed_bitstream());
         self.frames.prepare_for_resubscribe(expects_hw);
         let is_lan_or_private = self.is_local_lan_session()
-            || self.transport_kind == TransportPathKind::SelfHostedRelay;
+            || self.active_transport_kind() == TransportPathKind::SelfHostedRelay;
         let clamped_fps = self
             .cached_policy()
             .effective_fps(max_fps, is_lan_or_private);
@@ -8303,9 +9011,22 @@ impl KrpRemoteClient {
         let is_keyframe_ack = ack.requests_keyframe()
             || (ack.acked_seq > 0 && ack.acked_seq == self.frames.last_h264_keyframe_seq());
         let sent_udp = self.try_send_udp_ctrl_now(&raw);
-        if sent_udp && !is_keyframe_ack {
+        let now_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
+        let last_mirrored = self.last_mirrored_video_ack_ms.load(Ordering::Relaxed);
+        let frames_since = self.frames_since_mirrored_ack.fetch_add(1, Ordering::Relaxed) + 1;
+        let should_mirror = crate::p2p::subtransport::should_mirror_periodic_video_ack_to_reliable(
+            is_keyframe_ack,
+            self.udp_active.load(Ordering::Relaxed),
+            now_ms,
+            last_mirrored,
+            frames_since,
+        );
+        if sent_udp && !should_mirror {
             return Ok(());
         }
+        self.last_mirrored_video_ack_ms
+            .store(now_ms, Ordering::Relaxed);
+        self.frames_since_mirrored_ack.store(0, Ordering::Relaxed);
         // Mirror keyframe ACKs over the reliable TCP/WS lane too (`server.rs` handles
         // `OP_VIDEO_ACK` on TCP identically and deduplicates in-flight entries), preventing
         // dropped Frame-0/IDR UDP ACKs from triggering false `UDP video unacked` demotions.
@@ -8326,12 +9047,13 @@ impl KrpRemoteClient {
             let act_ms = self.udp_activated_at_ms.load(Ordering::Relaxed);
             let sub_ms = self.last_stream_sub_ms.load(Ordering::Relaxed);
             let last_v_ms = self.last_udp_video_rx_ms.load(Ordering::Relaxed);
+            let active_via_relay = self.active_via_relay();
             if should_clear_udp_active_on_reliable_video(
                 now_ms,
                 act_ms,
                 sub_ms,
                 last_v_ms,
-                self.via_relay,
+                active_via_relay,
                 tcp_frames_rx,
             ) {
                 let was_active = self.udp_active.swap(false, Ordering::Relaxed);
@@ -8346,12 +9068,11 @@ impl KrpRemoteClient {
                         kuku_proto::DiagLevel::Info,
                         "net.udp",
                         &format!(
-                            "reliable TCP video took over stream; clearing udp_active (prev_round={prev_round} round={round} now_ms={now_ms} act_ms={act_ms} sub_ms={sub_ms} last_udp_v_ms={last_v_ms} tcp_frames_rx={tcp_frames_rx} demoted_until_ms={demoted_until} via_relay={})",
-                            self.via_relay,
+                            "reliable TCP video took over stream; clearing udp_active (prev_round={prev_round} round={round} now_ms={now_ms} act_ms={act_ms} sub_ms={sub_ms} last_udp_v_ms={last_v_ms} tcp_frames_rx={tcp_frames_rx} demoted_until_ms={demoted_until} via_relay={active_via_relay})",
                         ),
                     );
                 }
-                self.set_all_stores_striped_tcp_mode(self.multi_lane_relay);
+                self.set_all_stores_striped_tcp_mode(self.multi_lane_relay && active_via_relay);
                 self.clear_all_stores_reasm_inflight();
             }
         }
@@ -8977,7 +9698,7 @@ impl KrpRemoteClient {
 
     #[inline]
     pub fn is_via_proxy(&self) -> bool {
-        self.peer.via_proxy
+        self.active_transport.snapshot().via_proxy
     }
 
     /// Returns `true` when closing/swapping this session would disrupt an interactive PTY shell,
@@ -9288,7 +10009,7 @@ impl KrpRemoteClient {
                         max_patch_kbps.unwrap_or(12_000),
                         active_pipeline,
                         fallback_reason,
-                        self.transport_kind,
+                        self.active_transport_kind(),
                         self.udp_active.load(Ordering::Relaxed),
                     ),
                 );
@@ -9384,7 +10105,7 @@ impl KrpRemoteClient {
 
     fn effective_controller_bitrate_cap_kbps(&self, requested_kbps: Option<u32>) -> Option<u32> {
         let ov = crate::net_profile::get_local_network_profile_override();
-        let local_ctrl_cap = match self.transport_kind {
+        let local_ctrl_cap = match self.active_transport_kind() {
             TransportPathKind::OfficialRelay => ov.relay_auto_bitrate_kbps,
             TransportPathKind::SelfHostedRelay => ov.lan_auto_bitrate_kbps,
             TransportPathKind::DirectP2p => {
@@ -9435,8 +10156,8 @@ impl KrpRemoteClient {
                 eff_saver,
             ));
         }
-        let is_lan_or_private =
-            self.is_local_lan_session() || self.transport_kind == TransportPathKind::SelfHostedRelay;
+        let is_lan_or_private = self.is_local_lan_session()
+            || self.active_transport_kind() == TransportPathKind::SelfHostedRelay;
         let eff_bitrate_kbps = self.effective_controller_bitrate_cap_kbps(bitrate_kbps);
         let clamped_fps = max_fps
             .filter(|&f| f > 0)
@@ -9447,6 +10168,11 @@ impl KrpRemoteClient {
             _ => None,
         };
         let wire_pref = preferred_codec.filter(|p| !matches!(p, kuku_proto::PreferredVideoCodec::Auto));
+        if let Some(pref) = preferred_codec
+            && let Ok(mut g) = self.active_preferred_codec.lock()
+        {
+            *g = Some(pref);
+        }
         let first_reply = self
             .call_rpc(
                 KrpRpcRequest::SetStreamQuality {
@@ -9643,9 +10369,15 @@ impl KrpRemoteClient {
             .lock()
             .ok()
             .and_then(|g| g.clone());
-        let upgraded_off_official_relay = prev.transport_kind == TransportPathKind::OfficialRelay
-            && self.transport_kind != TransportPathKind::OfficialRelay;
+        let upgraded_off_official_relay = prev.active_transport_kind()
+            == TransportPathKind::OfficialRelay
+            && self.active_transport_kind() != TransportPathKind::OfficialRelay;
         let prev_qual = prev.active_quality.lock().ok().and_then(|g| g.clone());
+        let prev_pref_codec = prev
+            .active_preferred_codec
+            .lock()
+            .ok()
+            .and_then(|g| *g);
         let prev_hybrid = prev.active_hybrid_gfx.lock().ok().and_then(|g| g.clone());
         let sub_opt = prev.active_stream_sub.lock().ok().and_then(|g| g.clone());
         if let Some((tid, max_fps, codecs)) = sub_opt {
@@ -9660,7 +10392,13 @@ impl KrpRemoteClient {
             };
             let mut seq_rx = self.frames.subscribe_seq();
             if self
-                .subscribe_stream_with_codecs(&tid, lifted_sub_fps, codecs)
+                .subscribe_stream_for_slot_with_pref(
+                    &tid,
+                    lifted_sub_fps,
+                    codecs,
+                    None,
+                    prev_pref_codec,
+                )
                 .await
                 .is_ok()
             {
@@ -9680,7 +10418,7 @@ impl KrpRemoteClient {
                         q_fps
                     };
                     let _ = self
-                        .set_stream_quality_with_saver(
+                        .set_stream_quality_with_codec(
                             &tid,
                             preset,
                             lifted_q_fps,
@@ -9689,6 +10427,7 @@ impl KrpRemoteClient {
                             q_dyn,
                             q_yuv,
                             q_saver,
+                            prev_pref_codec,
                         )
                         .await;
                 }
@@ -9741,7 +10480,7 @@ impl KrpRemoteClient {
                         q_fps
                     };
                 let _ = self
-                    .set_stream_quality_with_saver(
+                    .set_stream_quality_with_codec(
                         &q_tid,
                         preset,
                         lifted_q_fps,
@@ -9750,6 +10489,7 @@ impl KrpRemoteClient {
                         q_dyn,
                         q_yuv,
                         q_saver,
+                        prev_pref_codec,
                     )
                     .await;
             }
@@ -9812,6 +10552,912 @@ impl KrpRemoteClient {
             .and_then(|g| g.clone())
         {
             self.ensure_input_target_bound(Some(&bound_tid));
+        }
+        // Replay active microphone uplink (`SetMicUplink`), `SetLockOnDisconnect`, and persistent
+        // `AttachTerminal` bindings for legacy hosts without in-band path migration.
+        if let Some(mic_cfg) = prev.active_mic_uplink.lock().ok().and_then(|g| g.clone()) {
+            let _ = self
+                .set_mic_uplink(
+                    &mic_cfg.target_id,
+                    true,
+                    mic_cfg.sample_rate_hz,
+                    mic_cfg.channels,
+                    mic_cfg.mode,
+                )
+                .await;
+        }
+        if let Some(lock_enabled) = prev.active_lock_on_disconnect.lock().ok().and_then(|g| *g) {
+            let _ = self.set_lock_on_disconnect(lock_enabled).await;
+        }
+        let attached_terms: Vec<ActiveAttachedTerminal> = prev
+            .active_attached_terminals
+            .lock()
+            .ok()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+        for term in attached_terms {
+            let _ = self
+                .attach_terminal(
+                    &term.target_id,
+                    &term.term_id,
+                    term.cols,
+                    term.rows,
+                    Some(term.last_offset),
+                )
+                .await;
+        }
+    }
+
+    /// Exchanges an in-band `"krp.p2p.ice.v2"` candidate offer over the established `0x7F` Full
+    /// AEAD control channel, arming a host-side migration slot without relying on external signaling.
+    pub async fn negotiate_inband_migration_offer(
+        &self,
+        target_kind: TransportPathKind,
+        extra_candidates: &[String],
+    ) -> Result<crate::p2p::path_manager::InbandMigrationReadyV2, String> {
+        self.negotiate_inband_migration_offer_with_token(target_kind, extra_candidates, None)
+            .await
+    }
+
+    pub async fn negotiate_inband_migration_offer_with_token(
+        &self,
+        target_kind: TransportPathKind,
+        extra_candidates: &[String],
+        explicit_punch_token: Option<u64>,
+    ) -> Result<crate::p2p::path_manager::InbandMigrationReadyV2, String> {
+        if !self.is_connected() {
+            return Err("session disconnected".into());
+        }
+        if !self.supports_inband_path_migration() {
+            return Err("remote host does not advertise KRP_HELLO_FLAG_INBAND_PATH_MIGRATION".into());
+        }
+        let leg_id = self.next_migration_leg_id.fetch_add(1, Ordering::Relaxed);
+        let snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+        let mut cands = crate::p2p::candidate::gather_local_candidates(
+            &snap,
+            0,
+            self.local_direct_udp_port().unwrap_or(0),
+            true,
+            false,
+            &[],
+            &[],
+            extra_candidates,
+            &[],
+        );
+        cands.truncate(16);
+        let punch_token = Some(
+            explicit_punch_token
+                .filter(|&t| t != 0)
+                .unwrap_or_else(|| rand::random::<u64>().max(1)),
+        );
+        let ice = crate::p2p::candidate::build_ice_envelope_v2(
+            &snap,
+            punch_token,
+            crate::preflight::NatBehaviorKind::Unknown,
+            0,
+            crate::preflight::HairpinSupport::Unknown,
+            &cands,
+        );
+        let offer = crate::p2p::path_manager::InbandMigrationOfferV2 {
+            leg_id,
+            epoch: snap.epoch,
+            target_kind,
+            requested_direct_cipher: crate::p2p_config::snapshot().direct_encryption_mode,
+            ice: Some(ice),
+        };
+        let offer_val = serde_json::to_value(&offer)
+            .map_err(|e| format!("failed to encode InbandMigrationOfferV2: {e}"))?;
+        let payload = kuku_proto::KrpExtPayload::try_new(offer_val)
+            .map_err(|e| format!("InbandMigrationOfferV2 payload budget error: {e}"))?;
+        let reply = self
+            .call_rpc(
+                KrpRpcRequest::KrpExtension {
+                    schema: kuku_proto::EXT_SCHEMA_P2P_ICE_V2.into(),
+                    must_understand: true,
+                    target_id: None,
+                    payload,
+                },
+                4,
+            )
+            .await?;
+        match reply {
+            KrpRpcMessage::KrpExtension {
+                schema, payload, ..
+            } if schema == kuku_proto::EXT_SCHEMA_P2P_ICE_V2 => {
+                serde_json::from_value(payload.into_value())
+                    .map_err(|e| format!("invalid InbandMigrationReadyV2 reply: {e}"))
+            }
+            KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!("unexpected krp.p2p.ice.v2 reply: {other:?}")),
+        }
+    }
+
+    /// Performs a zero-disconnect make-before-break transport leg migration underneath this running
+    /// `KrpRemoteClient` (`Relay <-> Direct P2P <-> LAN`), preserving `session_id`, all active TCP
+    /// port-mapping streams (`0 RST`), `kuku-mux` PTY terminals, microphone uplink, file transfers,
+    /// `preferred_codec`, `KuKu-GFX`, and `SetLockOnDisconnect`.
+    pub async fn migrate_to_endpoint_inband(
+        &self,
+        endpoint_override: Option<&str>,
+        target_kind: TransportPathKind,
+        enforce_rtt_improvement: bool,
+    ) -> Result<crate::p2p::path_manager::ActiveTransportSnapshot, String> {
+        let _mig_guard = self.migration_lock.lock().await;
+        if !self.is_connected() {
+            return Err("session disconnected".into());
+        }
+        let Some(tid) = self.e2ee_transcript_id else {
+            return Err("in-band migration requires E2EE transcript_id".into());
+        };
+        if !self.supports_inband_path_migration() {
+            return Err("peer does not support in-band path migration".into());
+        }
+        let prev_snap = self.active_transport.snapshot();
+        let target_via_relay = target_kind != TransportPathKind::DirectP2p;
+        let punch_token = rand::random::<u64>().max(1);
+        let override_is_local = endpoint_override.is_some_and(|ep| {
+            let bare = ep
+                .trim()
+                .trim_start_matches("udp://")
+                .trim_start_matches("ws://")
+                .trim_start_matches("tcp://");
+            bare.parse::<SocketAddr>()
+                .is_ok_and(|sa| sa.ip().is_loopback() || crate::ws::is_private_lan_ip(&sa.ip()))
+                || crate::discovery::is_endpoint_on_local_lan(ep, false)
+                || crate::is_overlay_peer_desc(ep)
+        });
+        let mut ctrl_mig_punch_sock: Option<Arc<tokio::net::UdpSocket>> = None;
+        let mut extra_offer_cands: Vec<String> = Vec::new();
+        let mut ctrl_nat_behavior = crate::preflight::NatBehaviorKind::Unknown;
+        if !target_via_relay
+            && !override_is_local
+            && let Some(psock) = crate::preflight::bind_physical_or_any_v4_udp_socket(0)
+        {
+            let psock = Arc::new(psock);
+            let nat_rep = crate::preflight::discover_stun_report_on_udp_socket_with_extra(
+                &psock,
+                None,
+                Duration::from_millis(160),
+            )
+            .await;
+            ctrl_nat_behavior = nat_rep.behavior;
+            for mapped in nat_rep.mapped_addrs.into_iter().take(2) {
+                let cand = format!("udp://{mapped}");
+                if !extra_offer_cands.contains(&cand) {
+                    extra_offer_cands.push(cand);
+                }
+            }
+            ctrl_mig_punch_sock = Some(psock);
+        }
+
+        let ready = self
+            .negotiate_inband_migration_offer_with_token(
+                target_kind,
+                &extra_offer_cands,
+                Some(punch_token),
+            )
+            .await?;
+
+        let mut dial_targets: Vec<String> = Vec::new();
+        if let Some(ep) = endpoint_override.map(str::trim).filter(|s| !s.is_empty()) {
+            dial_targets.push(ep.to_owned());
+        }
+        if !target_via_relay {
+            let mut lan_first = Vec::new();
+            let mut wan_rest = Vec::new();
+            for addr in &ready.host_addrs {
+                if dial_targets.iter().any(|d| d.eq_ignore_ascii_case(addr)) {
+                    continue;
+                }
+                if crate::discovery::is_endpoint_on_local_lan(addr, false)
+                    || crate::is_overlay_peer_desc(addr)
+                {
+                    lan_first.push(addr.clone());
+                } else {
+                    wan_rest.push(addr.clone());
+                }
+            }
+            dial_targets.extend(lan_first);
+            dial_targets.extend(wan_rest);
+        }
+        if dial_targets.is_empty() {
+            return Err("no candidate endpoints available for in-band migration".into());
+        }
+
+        let verified_udp_store = Arc::new(crate::p2p::candidate::VerifiedUdpPathStore::new());
+        if !target_via_relay
+            && let Some(psock) = ctrl_mig_punch_sock
+        {
+            let udp_punch_targets: Vec<SocketAddr> = dial_targets
+                .iter()
+                .filter_map(|ep| ep.strip_prefix("udp://")?.parse::<SocketAddr>().ok())
+                .filter(|sa| {
+                    !sa.ip().is_loopback()
+                        && !crate::ws::is_private_lan_ip(&sa.ip())
+                        && !crate::is_overlay_ip(sa.ip())
+                })
+                .take(4)
+                .collect();
+            if !udp_punch_targets.is_empty() {
+                let peer_nat = crate::preflight::NatBehaviorKind::from_wire_str(
+                    &ready.ice.nat.nat_kind,
+                );
+                if let Some(vpath) = crate::p2p::puncher::punch_single_socket_verified_path(
+                    Arc::clone(&psock),
+                    crate::p2p::puncher::SingleSocketPunchParams {
+                        primary_targets: &udp_punch_targets,
+                        punch_token,
+                        local_nat: ctrl_nat_behavior,
+                        peer_nat,
+                        peer_stride: ready.ice.nat.stride.unwrap_or(0),
+                        route_class: kuku_proto::P2pRouteClassWire::PhysicalWan,
+                        timeout: Duration::from_millis(220),
+                    },
+                )
+                .await
+                {
+                    let punched_ep = format!("udp://{}", vpath.remote_addr);
+                    if !dial_targets.iter().any(|d| d == &punched_ep) {
+                        dial_targets.insert(0, punched_ep);
+                    }
+                    verified_udp_store.insert_path(vpath);
+                } else {
+                    for &target_sa in &udp_punch_targets {
+                        let siblings: Vec<SocketAddr> = udp_punch_targets
+                            .iter()
+                            .copied()
+                            .filter(|&sa| sa != target_sa)
+                            .collect();
+                        verified_udp_store.insert_path(
+                            crate::p2p::candidate::VerifiedUdpPath::new(
+                                Arc::clone(&psock),
+                                target_sa,
+                                Some(punch_token),
+                                kuku_proto::P2pRouteClassWire::PhysicalWan,
+                            )
+                            .with_siblings_and_stride(
+                                siblings,
+                                ready.ice.nat.stride.filter(|&s| s != 0),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut validated_opt = None;
+        let mut last_err = String::from("no candidate succeeded");
+        for ep in dial_targets.into_iter().take(6) {
+            match crate::p2p::path_manager::dial_and_validate_client_migration_leg_with_udp_store(
+                &ep,
+                target_via_relay,
+                target_kind,
+                &tid,
+                ready.leg_id,
+                ready.epoch,
+                ready.selected_direct_cipher,
+                Duration::from_millis(1600),
+                (!target_via_relay).then(|| Arc::clone(&verified_udp_store)),
+            )
+            .await
+            {
+                Ok(v) => {
+                    validated_opt = Some(v);
+                    break;
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+        let validated = validated_opt.ok_or(last_err)?;
+
+        if enforce_rtt_improvement
+            && prev_snap.transport_kind != TransportPathKind::DirectP2p
+            && !target_via_relay
+        {
+            let prev_rtt = (self.live_rtt_ms() > 0).then_some(self.live_rtt_ms());
+            if !crate::cloud::should_accept_silent_p2p_upgrade(
+                prev_snap.transport_kind,
+                prev_rtt,
+                Some(validated.measured_rtt_ms),
+            ) {
+                return Err(format!(
+                    "rejected degraded P2P leg RTT ({}ms vs relay {:?}ms)",
+                    validated.measured_rtt_ms, prev_rtt
+                ));
+            }
+        }
+
+        let temp_peer = ConnectedPeer {
+            addr: validated.peer_addr,
+            local_ip: validated.local_ip,
+            via_proxy: validated.via_proxy,
+            peer_different_wan: AtomicBool::new(false),
+            peer_same_wan: AtomicBool::new(validated.is_lan_endpoint),
+        };
+        let next_direct_net =
+            temp_peer.classify_direct_network(validated.via_relay, validated.transport_kind);
+        let net_label = match next_direct_net {
+            Some(DirectNetwork::Lan) => "lan",
+            Some(DirectNetwork::RoutedLan) => "routed_lan",
+            Some(DirectNetwork::Overlay) => "overlay",
+            Some(DirectNetwork::Wan) => "wan",
+            Some(DirectNetwork::Other) => "other",
+            None => "relay",
+        };
+        let commit_plain = kuku_proto::PathCommitFrame::signed(
+            &tid,
+            validated.leg_id,
+            prev_snap.leg_id,
+            validated.epoch,
+            0,
+            net_label,
+        )
+        .encode_ext_packet()?;
+
+        let (reader_done_tx, reader_done_rx) = oneshot::channel();
+        self.reader_leg_switch_tx
+            .send(ClientReaderLegSwitch {
+                leg_id: validated.leg_id,
+                reader: validated.reader,
+                rx_buf: validated.rx_buf,
+                rx_frag: validated.rx_frag,
+                e2ee_rx: validated.client_rx,
+                switched_tx: reader_done_tx,
+            })
+            .map_err(|_| "client reader task closed before cutover".to_owned())?;
+
+        let (writer_done_tx, writer_done_rx) = oneshot::channel();
+        self.high_tx
+            .send(OutboundItem::SwitchLeg(Box::new(ClientWriterLegSwitch {
+                writer: validated.writer,
+                e2ee_tx: validated.client_tx,
+                commit_plain,
+                done_tx: writer_done_tx,
+            })))
+            .map_err(|_| "client writer task closed before cutover".to_owned())?;
+
+        let prev_rtt_for_drain = self.live_rtt_ms();
+        let drain_wait =
+            crate::p2p::path_manager::compute_old_leg_commit_drain_timeout(prev_rtt_for_drain);
+
+        let writer_res = tokio::time::timeout(Duration::from_millis(2500), writer_done_rx)
+            .await
+            .map_err(|_| "client writer cutover timed out".to_owned())?
+            .map_err(|_| "client writer cutover channel dropped".to_owned())?;
+        writer_res?;
+        let _ = tokio::time::timeout(drain_wait + Duration::from_millis(600), reader_done_rx).await;
+
+        self.media_lane_epoch_tx
+            .send_modify(|v| *v = v.wrapping_add(1));
+        self.set_all_stores_striped_tcp_mode(false);
+        self.udp_active.store(false, Ordering::Relaxed);
+        self.udp_video_demoted_until_ms.store(0, Ordering::Relaxed);
+        self.udp_demote_round.store(0, Ordering::Relaxed);
+        if let Ok(mut g) = self.udp_fast_tx.write() {
+            *g = None;
+        }
+
+        let shared_udp_for_media = validated.shared_udp_transport.clone();
+        let next_snap = crate::p2p::path_manager::ActiveTransportSnapshot {
+            leg_id: validated.leg_id,
+            addr: validated.endpoint,
+            peer_addr: validated.peer_addr,
+            local_ip: validated.local_ip,
+            via_relay: validated.via_relay,
+            via_proxy: validated.via_proxy,
+            is_lan_endpoint: validated.is_lan_endpoint,
+            transport_kind: validated.transport_kind,
+            direct_network: next_direct_net,
+            effective_encryption_mode: validated.effective_encryption_mode,
+        };
+        self.live_rtt_ms
+            .store(validated.measured_rtt_ms.clamp(1, 5000), Ordering::Relaxed);
+        self.active_transport.update(next_snap.clone());
+        if !next_snap.via_relay {
+            self.attach_migrated_direct_media_transports(
+                &tid,
+                &ready,
+                &next_snap,
+                shared_udp_for_media,
+            );
+        }
+        if self.is_stream_subscribed() {
+            let _ = self.request_keyframe();
+        }
+        Ok(next_snap)
+    }
+
+    fn attach_migrated_direct_media_transports(
+        &self,
+        tid: &[u8; 32],
+        ready: &crate::p2p::path_manager::InbandMigrationReadyV2,
+        snap: &crate::p2p::path_manager::ActiveTransportSnapshot,
+        shared_udp_transport: Option<Arc<crate::udp_stream::SharedClientUdpTransport>>,
+    ) {
+        let Some(cli_arc) = self.weak_self.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let is_loopback = snap
+            .peer_addr
+            .is_some_and(|sa| sa.ip().to_canonical().is_loopback());
+        let is_relay_or_proxied =
+            snap.via_relay || snap.via_proxy || (!cfg!(test) && is_loopback);
+
+        // 1. Re-establish `KRP-UDP` fast media endpoint (`WsStream::Udp` shared 4-tuple OR dedicated
+        //    Direct UDP socket paired with the migrated Direct TCP leg).
+        if let (Some(uport), Some(ukey_hex)) = (ready.udp_port, ready.udp_key_hex.as_deref())
+            && let Some((ukey, _)) = crate::udp_fast::parse_udp_session_key(ukey_hex)
+            && let Ok(ucipher) = crate::udp_fast::KrpUdpCipher::new_with_mode(
+                &ukey,
+                snap.effective_encryption_mode,
+                is_relay_or_proxied,
+            )
+        {
+            let mut shared_udp_fast_rx = None;
+            let mut new_udp_ep: Option<Arc<UdpFastEndpoint>> = None;
+            if let Some(su) = shared_udp_transport.as_ref() {
+                shared_udp_fast_rx = su.take_fast_rx();
+                let (rebind_tx, _) = watch::channel(0u64);
+                new_udp_ep = Some(Arc::new(UdpFastEndpoint {
+                    sock: RwLock::new(Arc::clone(&su.socket)),
+                    cipher: Arc::new(ucipher),
+                    peer_addr: RwLock::new(su.current_peer_addr()),
+                    shared_udp: Some(Arc::clone(su)),
+                    is_unconnected_mux: su.is_shared_mux,
+                    is_shared_mux: su.is_shared_mux,
+                    rebind_tx,
+                    relay_meter: None,
+                }));
+            } else if let Some(peer_sock) = snap
+                .peer_addr
+                .map(|sa| SocketAddr::new(sa.ip(), uport))
+                .or_else(|| crate::udp_fast::resolve_udp_endpoint_addr(&snap.addr, uport))
+                && crate::preflight::execute_udp_preflight().allows_peer(peer_sock)
+            {
+                let needs_stun_punch = !snap.is_lan_endpoint && peer_sock.is_ipv4();
+                let connect_sock = !peer_sock.is_ipv6() && !needs_stun_punch;
+                if let Some((tok_udp, _)) =
+                    bind_connected_client_udp_socket_with_mode(peer_sock, true, connect_sock)
+                {
+                    let (rebind_tx, _) = watch::channel(0u64);
+                    new_udp_ep = Some(Arc::new(UdpFastEndpoint {
+                        sock: RwLock::new(Arc::new(tok_udp)),
+                        cipher: Arc::new(ucipher),
+                        peer_addr: RwLock::new(peer_sock),
+                        shared_udp: None,
+                        is_unconnected_mux: !connect_sock,
+                        is_shared_mux: false,
+                        rebind_tx,
+                        relay_meter: None,
+                    }));
+                }
+            }
+
+            if let Some(udp_ep) = new_udp_ep {
+                if let Ok(mut g) = self.udp_fast_tx.write() {
+                    *g = Some(Arc::clone(&udp_ep));
+                }
+                if shared_udp_transport.is_some() {
+                    let cur_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
+                    self.udp_activated_at_ms.store(cur_ms, Ordering::Relaxed);
+                    self.udp_active.store(true, Ordering::Relaxed);
+                }
+
+                let ep_probe = Arc::clone(&udp_ep);
+                let cli_probe = Arc::clone(&cli_arc);
+                let mut dead_rx_probe = self.dead_tx.subscribe();
+                let mut epoch_rx_probe = self.media_lane_epoch_tx.subscribe();
+                let bound_epoch = *epoch_rx_probe.borrow();
+                tokio::spawn(async move {
+                    for fast_ms in [0u64, 90, 260] {
+                        if fast_ms > 0 {
+                            tokio::select! {
+                                _ = dead_rx_probe.changed() => return,
+                                _ = epoch_rx_probe.changed() => {
+                                    if *epoch_rx_probe.borrow() != bound_epoch {
+                                        return;
+                                    }
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(fast_ms)) => {}
+                            }
+                        }
+                        if !cli_probe.is_connected() || *epoch_rx_probe.borrow() != bound_epoch {
+                            return;
+                        }
+                        let Some(sock_probe) = ep_probe.sock.read().ok().map(|g| Arc::clone(&g))
+                        else {
+                            return;
+                        };
+                        let now_us = cli_probe.session_started_at.elapsed().as_micros() as u64;
+                        let rx_ok = cli_probe.udp_active.load(Ordering::Relaxed);
+                        if let Ok(probe) = crate::udp_fast::seal_client_probe_with_rx_state(
+                            &ep_probe.cipher,
+                            now_us,
+                            rx_ok,
+                        ) {
+                            let _ = ep_probe.send_dgram(&sock_probe, &probe).await;
+                        }
+                    }
+                    let mut ticker = tokio::time::interval(Duration::from_millis(1000));
+                    ticker.tick().await;
+                    loop {
+                        tokio::select! {
+                            _ = dead_rx_probe.changed() => break,
+                            _ = epoch_rx_probe.changed() => {
+                                if *epoch_rx_probe.borrow() != bound_epoch {
+                                    break;
+                                }
+                            }
+                            _ = ticker.tick() => {
+                                if !cli_probe.is_connected() {
+                                    break;
+                                }
+                                let Some(sock_probe) =
+                                    ep_probe.sock.read().ok().map(|g| Arc::clone(&g))
+                                else {
+                                    break;
+                                };
+                                let now_us =
+                                    cli_probe.session_started_at.elapsed().as_micros() as u64;
+                                let rx_ok = cli_probe.udp_active.load(Ordering::Relaxed);
+                                if let Ok(probe) =
+                                    crate::udp_fast::seal_client_probe_with_rx_state(
+                                        &ep_probe.cipher,
+                                        now_us,
+                                        rx_ok,
+                                    )
+                                {
+                                    let _ = ep_probe.send_dgram(&sock_probe, &probe).await;
+                                }
+                            }
+                        }
+                    }
+                });
+
+                let ep_rx = Arc::clone(&udp_ep);
+                let cli_udp = Arc::clone(&cli_arc);
+                let mut dead_rx_udp = self.dead_tx.subscribe();
+                let mut epoch_rx_udp = self.media_lane_epoch_tx.subscribe();
+                let mut rebind_rx_reader = udp_ep.rebind_tx.subscribe();
+                let last_rx_udp = Arc::clone(&self.last_rx_ms);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 2048];
+                    let mut reasm = crate::udp_fast::UdpVideoReassembler::default();
+                    let mut rtt_filter = UdpRttMedianFilter::default();
+                    let mut observed_reasm_epoch = cli_udp.frames.stream_epoch();
+                    let mut tlp_tick = tokio::time::interval(Duration::from_millis(14));
+                    tlp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    let mut cur_sock = match ep_rx.sock.read().ok() {
+                        Some(g) => Arc::clone(&g),
+                        None => return,
+                    };
+                    let handle_migrated_pkt =
+                        |pkt: &mut [u8],
+                         reasm: &mut crate::udp_fast::UdpVideoReassembler,
+                         rtt_filter: &mut UdpRttMedianFilter,
+                         observed_reasm_epoch: &mut u64,
+                         cur_sock: &Arc<tokio::net::UdpSocket>| {
+                            let Some((kind, plain, is_auth)) =
+                                crate::udp_fast::open_host_datagram_in_place_with_auth(
+                                    &ep_rx.cipher,
+                                    pkt,
+                                )
+                            else {
+                                return;
+                            };
+                            let cur_mono_ms =
+                                cli_udp.session_started_at.elapsed().as_millis().max(1) as u64;
+                            last_rx_udp.store(cur_mono_ms, Ordering::Relaxed);
+                            let cur_net_ep =
+                                crate::p2p::env::NetworkEnvManager::global().current_epoch();
+                            if is_auth
+                                && cli_udp.udp_circuit_breaker.is_udp_permitted(cur_net_ep)
+                                && !cli_udp.udp_active.swap(true, Ordering::Relaxed)
+                            {
+                                cli_udp
+                                    .udp_activated_at_ms
+                                    .store(cur_mono_ms, Ordering::Relaxed);
+                                let confirm_us =
+                                    cli_udp.session_started_at.elapsed().as_micros() as u64;
+                                if let Ok(confirm_pkt) =
+                                    crate::udp_fast::seal_client_probe_with_rx_state(
+                                        &ep_rx.cipher,
+                                        confirm_us,
+                                        true,
+                                    )
+                                {
+                                    let _ = ep_rx.try_send_dgram(cur_sock, &confirm_pkt);
+                                }
+                            }
+                            match kind {
+                                crate::udp_fast::UDP_PKT_PROBE_ACK if plain.len() >= 8 => {
+                                    if let Ok(raw8) = plain[..8].try_into() {
+                                        let sent_us = u64::from_le_bytes(raw8);
+                                        let cur_us =
+                                            cli_udp.session_started_at.elapsed().as_micros() as u64;
+                                        if cur_us >= sent_us {
+                                            let rtt = rtt_filter.record_rtt_us(cur_us - sent_us);
+                                            cli_udp.live_rtt_ms.store(rtt, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                                crate::udp_fast::UDP_PKT_AUDIO_FRAME => {
+                                    ingest_inbound_audio_packet(&cli_udp, plain);
+                                }
+                                crate::udp_fast::UDP_PKT_VIDEO_FRAG
+                                | crate::udp_fast::UDP_PKT_VIDEO_RTX
+                                | crate::udp_fast::UDP_PKT_VIDEO_FEC_PARITY => {
+                                    let cur_epoch = cli_udp.frames.stream_epoch();
+                                    if cur_epoch != *observed_reasm_epoch {
+                                        *observed_reasm_epoch = cur_epoch;
+                                        reasm.reset();
+                                    }
+                                    let outcome =
+                                        reasm.push_datagram(kind, plain, Instant::now());
+                                    for (nack_seq, missing_idxs) in outcome.nack_requests {
+                                        if let Ok(nack_pkt) =
+                                            crate::udp_fast::seal_client_video_nack(
+                                                &ep_rx.cipher,
+                                                nack_seq,
+                                                &missing_idxs,
+                                            )
+                                        {
+                                            let _ = ep_rx.try_send_dgram(cur_sock, &nack_pkt);
+                                        }
+                                    }
+                                    if let Some(full_pkt) = outcome.completed_frame
+                                        && ingest_inbound_video_packet(&cli_udp, &full_pkt)
+                                    {
+                                        cli_udp
+                                            .last_udp_video_rx_ms
+                                            .store(cur_mono_ms, Ordering::Relaxed);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        };
+
+                    loop {
+                        tokio::select! {
+                            _ = dead_rx_udp.changed() => break,
+                            _ = epoch_rx_udp.changed() => {
+                                if *epoch_rx_udp.borrow() != bound_epoch {
+                                    break;
+                                }
+                            }
+                            changed = rebind_rx_reader.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                                let _ = rebind_rx_reader.borrow_and_update();
+                                if let Ok(g) = ep_rx.sock.read() {
+                                    cur_sock = Arc::clone(&g);
+                                }
+                            }
+                            _ = tlp_tick.tick(), if reasm.has_inflight() => {
+                                let rtt = cli_udp.live_rtt_ms.load(Ordering::Relaxed);
+                                for (nack_seq, missing_idxs) in
+                                    reasm.poll_tail_loss_nacks(Instant::now(), rtt)
+                                {
+                                    if let Ok(nack_pkt) = crate::udp_fast::seal_client_video_nack(
+                                        &ep_rx.cipher,
+                                        nack_seq,
+                                        &missing_idxs,
+                                    ) {
+                                        let _ = ep_rx.try_send_dgram(&cur_sock, &nack_pkt);
+                                    }
+                                }
+                            }
+                            shared_pkt = async {
+                                match shared_udp_fast_rx.as_mut() {
+                                    Some(rx) => rx.recv().await,
+                                    None => std::future::pending().await,
+                                }
+                            }, if shared_udp_fast_rx.is_some() => {
+                                let Some(mut first_pkt) = shared_pkt else {
+                                    break;
+                                };
+                                handle_migrated_pkt(
+                                    &mut first_pkt,
+                                    &mut reasm,
+                                    &mut rtt_filter,
+                                    &mut observed_reasm_epoch,
+                                    &cur_sock,
+                                );
+                            }
+                            res = async {
+                                if ep_rx.is_unconnected_mux {
+                                    cur_sock
+                                        .recv_from(&mut buf)
+                                        .await
+                                        .map(|(n, src)| (n, Some(src)))
+                                } else {
+                                    cur_sock.recv(&mut buf).await.map(|n| (n, None))
+                                }
+                            }, if shared_udp_fast_rx.is_none() => {
+                                if let Ok((n, src)) = res
+                                    && n > 0
+                                {
+                                    if let Some(peer_src) = src {
+                                        let expected_peer = ep_rx.current_peer_addr();
+                                        if !should_accept_unconnected_udp_peer(
+                                            peer_src,
+                                            expected_peer,
+                                        ) && !should_accept_verified_probe_ack_peer(
+                                            expected_peer,
+                                            peer_src,
+                                            true,
+                                        ) {
+                                            continue;
+                                        }
+                                    }
+                                    handle_migrated_pkt(
+                                        &mut buf[..n],
+                                        &mut reasm,
+                                        &mut rtt_filter,
+                                        &mut observed_reasm_epoch,
+                                        &cur_sock,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        // 2. Re-establish Direct TCP `/krp/__media` dual-lane (`KRP_HELLO_FLAG_DIRECT_MULTI_LANE`)
+        //    whenever the migrated leg is Direct TCP (not `WsStream::Udp`).
+        if shared_udp_transport.is_none()
+            && (self.peer_welcome_flags & kuku_proto::KRP_HELLO_FLAG_DIRECT_MULTI_LANE) != 0
+            && let Some(direct_sa) = snap.peer_addr
+            && let Ok((cbind, expected_hbind, _, mut media_rx_cipher)) =
+                crate::p2p::subtransport::derive_direct_tcp_media_lane_ciphers_for_leg(
+                    tid,
+                    snap.leg_id,
+                )
+        {
+            let media_url = format!("ws://{direct_sa}/krp/__media");
+            let cli_media = Arc::clone(&cli_arc);
+            let mut dead_rx_media = self.dead_tx.subscribe();
+            let mut epoch_rx_media = self.media_lane_epoch_tx.subscribe();
+            let bound_epoch = *epoch_rx_media.borrow_and_update();
+            let last_rx_media = Arc::clone(&self.last_rx_ms);
+            let last_ctrl_media = Arc::clone(&self.last_pong_or_ctrl_rx_ms);
+            tokio::spawn(async move {
+                let Ok(Ok((m_stream, mut m_rx_buf, _))) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    client_ws_connect_with_caps(&media_url, "/krp/__media"),
+                )
+                .await
+                else {
+                    return;
+                };
+                if *epoch_rx_media.borrow() != bound_epoch {
+                    return;
+                }
+                let (mut m_reader, mut m_writer) = tokio::io::split(m_stream);
+                if write_ws_frame(&mut m_writer, 0x2, &cbind, true)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut m_frag: Option<(u8, Vec<u8>)> = None;
+                let mut m_chunk = vec![0u8; 65_536];
+                let verified = tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        while let Ok(Some(f)) =
+                            try_pop_ws_frame_stateful(&mut m_rx_buf, &mut m_frag)
+                        {
+                            match f {
+                                WsFrame::Binary(b) => {
+                                    return crate::e2ee::constant_time_eq_34(&b, &expected_hbind);
+                                }
+                                WsFrame::Ping(p) => {
+                                    if write_ws_frame(&mut m_writer, 0xA, &p, true)
+                                        .await
+                                        .is_err()
+                                    {
+                                        return false;
+                                    }
+                                }
+                                WsFrame::Close(_) => return false,
+                                _ => {}
+                            }
+                        }
+                        let Ok(n) = m_reader.read(&mut m_chunk).await else {
+                            return false;
+                        };
+                        if n == 0 {
+                            return false;
+                        }
+                        m_rx_buf.extend_from_slice(&m_chunk[..n]);
+                    }
+                })
+                .await
+                .unwrap_or(false);
+                if !verified || *epoch_rx_media.borrow() != bound_epoch {
+                    return;
+                }
+                loop {
+                    loop {
+                        if *epoch_rx_media.borrow() != bound_epoch {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                write_ws_frame(&mut m_writer, 0x8, &[], true),
+                            )
+                            .await;
+                            return;
+                        }
+                        let raw_f = match try_pop_ws_frame_stateful(&mut m_rx_buf, &mut m_frag) {
+                            Ok(Some(f)) => f,
+                            Ok(None) => break,
+                            Err(_) => return,
+                        };
+                        let now_ms = cli_media.session_started_at.elapsed().as_millis() as u64;
+                        last_rx_media.store(now_ms, Ordering::Relaxed);
+                        match raw_f {
+                            WsFrame::Close(_) => return,
+                            WsFrame::Ping(p) => {
+                                last_ctrl_media.store(now_ms, Ordering::Relaxed);
+                                if write_ws_frame(&mut m_writer, 0xA, &p, true)
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            WsFrame::Binary(mut sealed) => {
+                                let Ok((inner_op, plain)) =
+                                    media_rx_cipher.open_full_in_place(&mut sealed)
+                                else {
+                                    return;
+                                };
+                                last_ctrl_media.store(now_ms, Ordering::Relaxed);
+                                if inner_op == crate::e2ee::E2EE_INNER_BINARY
+                                    && plain.first() == Some(&OP_VIDEO_FRAME)
+                                {
+                                    cli_media.record_reliable_stream_video_frame();
+                                    ingest_inbound_video_packet(&cli_media, plain);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = epoch_rx_media.changed() => {
+                            if *epoch_rx_media.borrow() != bound_epoch {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(400),
+                                    write_ws_frame(&mut m_writer, 0x8, &[], true),
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                        _ = dead_rx_media.changed() => {
+                            if *dead_rx_media.borrow() {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(500),
+                                    write_ws_frame(&mut m_writer, 0x8, &[], true),
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                        r = m_reader.read(&mut m_chunk) => {
+                            match r {
+                                Ok(n) if n > 0 => m_rx_buf.extend_from_slice(&m_chunk[..n]),
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+            });
         }
     }
 
@@ -9941,8 +11587,36 @@ impl KrpRemoteClient {
                 muted_by_host,
                 reason,
                 ..
-            } => Ok((active, muted_by_host, reason)),
-            KrpRpcMessage::ActionOk { .. } => Ok((enabled, false, None)),
+            } => {
+                if let Ok(mut g) = self.active_mic_uplink.lock() {
+                    *g = if enabled && active {
+                        Some(ActiveMicUplinkConfig {
+                            target_id: target_id.to_owned(),
+                            sample_rate_hz,
+                            channels,
+                            mode,
+                        })
+                    } else {
+                        None
+                    };
+                }
+                Ok((active, muted_by_host, reason))
+            }
+            KrpRpcMessage::ActionOk { .. } => {
+                if let Ok(mut g) = self.active_mic_uplink.lock() {
+                    *g = if enabled {
+                        Some(ActiveMicUplinkConfig {
+                            target_id: target_id.to_owned(),
+                            sample_rate_hz,
+                            channels,
+                            mode,
+                        })
+                    } else {
+                        None
+                    };
+                }
+                Ok((enabled, false, None))
+            }
             KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
             other => Err(format!("unexpected SetMicUplink reply: {other:?}")),
         }
@@ -10107,7 +11781,12 @@ impl KrpRemoteClient {
             .call_rpc(KrpRpcRequest::SetLockOnDisconnect { enabled }, 5)
             .await?
         {
-            KrpRpcMessage::ActionOk { .. } => Ok(()),
+            KrpRpcMessage::ActionOk { .. } => {
+                if let Ok(mut g) = self.active_lock_on_disconnect.lock() {
+                    *g = Some(enabled);
+                }
+                Ok(())
+            }
             other => Err(format!("unexpected SetLockOnDisconnect reply: {other:?}")),
         }
     }
@@ -11101,12 +12780,26 @@ impl KrpRemoteClient {
                 ..
             } => {
                 let payload = base64_decode(&payload_base64).unwrap_or_default();
+                let init_off = payload.len() as u64;
                 if let Ok(mut g) = self.terminals.write() {
                     if let Some(existing) = g.iter_mut().find(|s| s.term_id == summary.term_id) {
                         *existing = summary.clone();
                     } else {
                         g.push(summary.clone());
                     }
+                }
+                if let Ok(mut att) = self.active_attached_terminals.lock() {
+                    att.insert(
+                        summary.term_id.clone(),
+                        ActiveAttachedTerminal {
+                            target_id: target_id.to_owned(),
+                            term_id: summary.term_id.clone(),
+                            term_num,
+                            cols,
+                            rows,
+                            last_offset: init_off,
+                        },
+                    );
                 }
                 Ok((summary, term_num, hydrate_mode, payload))
             }
@@ -11144,12 +12837,26 @@ impl KrpRemoteClient {
                 ..
             } => {
                 let payload = base64_decode(&payload_base64).unwrap_or_default();
+                let init_off = payload.len() as u64;
                 if let Ok(mut g) = self.terminals.write() {
                     if let Some(existing) = g.iter_mut().find(|s| s.term_id == summary.term_id) {
                         *existing = summary.clone();
                     } else {
                         g.push(summary.clone());
                     }
+                }
+                if let Ok(mut att) = self.active_attached_terminals.lock() {
+                    att.insert(
+                        summary.term_id.clone(),
+                        ActiveAttachedTerminal {
+                            target_id: target_id.to_owned(),
+                            term_id: summary.term_id.clone(),
+                            term_num,
+                            cols,
+                            rows,
+                            last_offset: init_off,
+                        },
+                    );
                 }
                 Ok((summary, term_num, hydrate_mode, payload))
             }
@@ -11174,12 +12881,20 @@ impl KrpRemoteClient {
             .await?;
         match resp {
             KrpRpcMessage::TerminalsSnapshot { sessions, .. } => {
+                if let Ok(mut att) = self.active_attached_terminals.lock() {
+                    att.remove(term_id);
+                }
                 if let Ok(mut g) = self.terminals.write() {
                     *g = sessions.clone();
                 }
                 Ok(sessions)
             }
-            KrpRpcMessage::ActionOk { .. } => Ok(self.cached_terminals()),
+            KrpRpcMessage::ActionOk { .. } => {
+                if let Ok(mut att) = self.active_attached_terminals.lock() {
+                    att.remove(term_id);
+                }
+                Ok(self.cached_terminals())
+            }
             KrpRpcMessage::Error { message, .. } => Err(message),
             other => Err(format!("unexpected detach_terminal reply: {other:?}")),
         }
@@ -11231,6 +12946,9 @@ impl KrpRemoteClient {
             .await?;
         match resp {
             KrpRpcMessage::TerminalsSnapshot { sessions, .. } => {
+                if let Ok(mut att) = self.active_attached_terminals.lock() {
+                    att.remove(term_id);
+                }
                 if let Ok(mut g) = self.terminals.write() {
                     *g = sessions.clone();
                 }
@@ -12704,67 +14422,101 @@ fn bind_connected_client_udp_socket_with_mode(
     connect_socket: bool,
 ) -> Option<(tokio::net::UdpSocket, bool)> {
     let tun_active = crate::discovery::is_any_tun_adapter_active();
-    let allow_if_pin = !cfg!(target_os = "android") || !tun_active;
-    let try_build =
-        |nic_bind: Option<(std::net::IpAddr, Option<u32>)>| -> Option<std::net::UdpSocket> {
-            let domain = if peer_sock.is_ipv6() {
-                socket2::Domain::IPV6
-            } else {
-                socket2::Domain::IPV4
-            };
-            let raw_sock = socket2::Socket::new(
-                domain,
-                socket2::Type::DGRAM,
-                Some(socket2::Protocol::UDP),
-            )
-            .ok()?;
-            let sref = socket2::SockRef::from(&raw_sock);
-            crate::discovery::disable_windows_udp_connreset_raw(&sref);
-            let _ = sref.set_send_buffer_size(4 * 1024 * 1024);
-            let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
-            if let Some((local_ip, if_idx)) = nic_bind {
-                if allow_if_pin {
-                    match local_ip {
-                        std::net::IpAddr::V4(_) => {
-                            crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
-                        }
-                        std::net::IpAddr::V6(_) => {
-                            crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
-                        }
-                    }
-                }
-                let bind_sa = std::net::SocketAddr::new(local_ip, 0);
-                if raw_sock.bind(&bind_sa.into()).is_err() {
-                    if allow_if_pin && local_ip.is_ipv6() {
-                        crate::discovery::bind_ipv6_socket_to_interface(&sref, None);
-                    }
-                    return None;
-                }
-            } else {
-                let bind_any: std::net::SocketAddr = if peer_sock.is_ipv6() {
-                    ([0u16; 8], 0).into()
-                } else {
-                    ([0, 0, 0, 0], 0).into()
-                };
-                raw_sock.bind(&bind_any.into()).ok()?;
-            }
-            let std_udp: std::net::UdpSocket = raw_sock.into();
-            let _ = std_udp.set_nonblocking(true);
-            // Keep IPv6 client UDP sockets unconnected so SLAAC temporary/privacy addresses on the
-            // same `/64` can deliver replies via `recv_from()` without `ECONNREFUSED` or silent
-            // source-IP mismatch drops. IPv4 keeps connected UDP semantics unchanged.
-            if connect_socket && !peer_sock.is_ipv6() {
-                std_udp.connect(peer_sock).ok()?;
-            }
-            Some(std_udp)
+    let has_android_net = !crate::p2p::android_net::current_android_networks().is_empty();
+    let allow_phys_pin = !cfg!(target_os = "android") || has_android_net || !tun_active;
+    let allow_os_if_pin = !cfg!(target_os = "android") || !tun_active;
+    let prefer_android_wan_bypass = match peer_sock.ip() {
+        std::net::IpAddr::V4(v4) => crate::discovery::should_bypass_tun_for_v4(v4),
+        std::net::IpAddr::V6(v6) => crate::discovery::is_global_unicast_ipv6(v6),
+    };
+    let try_build = |nic_bind: Option<(std::net::IpAddr, Option<u32>)>,
+                     android_physical_bypass: bool|
+     -> Option<std::net::UdpSocket> {
+        let domain = if peer_sock.is_ipv6() {
+            socket2::Domain::IPV6
+        } else {
+            socket2::Domain::IPV4
         };
+        let raw_sock = socket2::Socket::new(
+            domain,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .ok()?;
+        let sref = socket2::SockRef::from(&raw_sock);
+        crate::discovery::disable_windows_udp_connreset_raw(&sref);
+        let _ = sref.set_send_buffer_size(4 * 1024 * 1024);
+        let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
+        if let Some((local_ip, if_idx)) = nic_bind {
+            let android_net_bound = if android_physical_bypass {
+                crate::p2p::android_net::bind_sockref_to_android_network(
+                    &sref,
+                    Some(local_ip),
+                    Some(peer_sock.ip()),
+                    prefer_android_wan_bypass,
+                )
+            } else {
+                false
+            };
+            if cfg!(target_os = "android")
+                && tun_active
+                && android_physical_bypass
+                && !android_net_bound
+            {
+                return None;
+            }
+            if allow_os_if_pin && !android_net_bound {
+                match local_ip {
+                    std::net::IpAddr::V4(_) => {
+                        crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+                    }
+                    std::net::IpAddr::V6(_) => {
+                        crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
+                    }
+                }
+            }
+            let bind_sa = std::net::SocketAddr::new(local_ip, 0);
+            if raw_sock.bind(&bind_sa.into()).is_err() {
+                if allow_os_if_pin && !android_net_bound && local_ip.is_ipv6() {
+                    crate::discovery::bind_ipv6_socket_to_interface(&sref, None);
+                }
+                return None;
+            }
+        } else {
+            if android_physical_bypass
+                && !crate::p2p::android_net::bind_sockref_to_android_network(
+                    &sref,
+                    None,
+                    Some(peer_sock.ip()),
+                    prefer_android_wan_bypass,
+                )
+            {
+                return None;
+            }
+            let bind_any: std::net::SocketAddr = if peer_sock.is_ipv6() {
+                ([0u16; 8], 0).into()
+            } else {
+                ([0, 0, 0, 0], 0).into()
+            };
+            raw_sock.bind(&bind_any.into()).ok()?;
+        }
+        let std_udp: std::net::UdpSocket = raw_sock.into();
+        let _ = std_udp.set_nonblocking(true);
+        // Keep IPv6 client UDP sockets unconnected so SLAAC temporary/privacy addresses on the
+        // same `/64` can deliver replies via `recv_from()` without `ECONNREFUSED` or silent
+        // source-IP mismatch drops. IPv4 keeps connected UDP semantics unchanged.
+        if connect_socket && !peer_sock.is_ipv6() {
+            std_udp.connect(peer_sock).ok()?;
+        }
+        Some(std_udp)
+    };
 
     let v4_bind = |(ip, idx): (std::net::Ipv4Addr, Option<u32>)| (std::net::IpAddr::V4(ip), idx);
     let v6_bind = |(ip, idx): (std::net::Ipv6Addr, Option<u32>)| (std::net::IpAddr::V6(ip), idx);
 
     let (std_udp, used_phys) = match peer_sock.ip() {
         std::net::IpAddr::V4(v4) if prefer_physical_nic => {
-            let phys_cand = if allow_if_pin {
+            let phys_cand = if allow_phys_pin {
                 crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
                     if crate::discovery::should_bypass_tun_for_v4(v4) {
                         crate::discovery::find_primary_physical_egress_v4_for_target_if_tun_active(
@@ -12777,58 +14529,62 @@ fn bind_connected_client_udp_socket_with_mode(
             } else {
                 None
             };
-            if let Some(phys_bind) = phys_cand {
-                if let Some(u) = try_build(Some(v4_bind(phys_bind))) {
-                    (u, true)
-                } else {
-                    let virt = if allow_if_pin {
-                        crate::discovery::find_local_virtual_nic_bind_v4(v4)
+            let phys_udp = phys_cand
+                .and_then(|phys_bind| try_build(Some(v4_bind(phys_bind)), true))
+                .or_else(|| {
+                    if cfg!(target_os = "android") && has_android_net {
+                        try_build(None, true)
                     } else {
                         None
-                    };
-                    let u = virt
-                        .and_then(|vb| try_build(Some(v4_bind(vb))))
-                        .or_else(|| try_build(None))?;
-                    (u, false)
-                }
+                    }
+                });
+            if let Some(u) = phys_udp {
+                (u, true)
             } else {
-                let virt = if allow_if_pin {
+                let virt = if allow_os_if_pin {
                     crate::discovery::find_local_virtual_nic_bind_v4(v4)
                 } else {
                     None
                 };
                 let u = virt
-                    .and_then(|vb| try_build(Some(v4_bind(vb))))
-                    .or_else(|| try_build(None))?;
+                    .and_then(|vb| try_build(Some(v4_bind(vb)), false))
+                    .or_else(|| try_build(None, false))?;
                 (u, false)
             }
         }
         std::net::IpAddr::V4(v4) => {
-            let virt = if allow_if_pin {
+            let virt = if allow_os_if_pin {
                 crate::discovery::find_local_virtual_nic_bind_v4(v4)
             } else {
                 None
             };
             let u = virt
-                .and_then(|vb| try_build(Some(v4_bind(vb))))
-                .or_else(|| try_build(None))?;
+                .and_then(|vb| try_build(Some(v4_bind(vb)), false))
+                .or_else(|| try_build(None, false))?;
             (u, false)
         }
         std::net::IpAddr::V6(v6) if prefer_physical_nic => {
-            let phys_v6_cand = if allow_if_pin && crate::discovery::is_global_unicast_ipv6(v6) {
+            let phys_v6_cand = if allow_phys_pin && crate::discovery::is_global_unicast_ipv6(v6) {
                 crate::discovery::find_primary_physical_egress_v6_if_tun_active()
             } else {
                 None
             };
-            if let Some(phys_bind) = phys_v6_cand
-                && let Some(u) = try_build(Some(v6_bind(phys_bind)))
-            {
+            let phys_udp = phys_v6_cand
+                .and_then(|phys_bind| try_build(Some(v6_bind(phys_bind)), true))
+                .or_else(|| {
+                    if cfg!(target_os = "android") && has_android_net {
+                        try_build(None, true)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(u) = phys_udp {
                 (u, true)
             } else {
-                (try_build(None)?, false)
+                (try_build(None, false)?, false)
             }
         }
-        std::net::IpAddr::V6(_) => (try_build(None)?, false),
+        std::net::IpAddr::V6(_) => (try_build(None, false)?, false),
     };
 
     let tok_sock = if let Ok(handle) = tokio::runtime::Handle::try_current() {

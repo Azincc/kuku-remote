@@ -213,6 +213,7 @@ pub fn invalidate_udp_preflight_cache() {
         && let Ok(mut guard) = lock.write() {
             *guard = None;
         }
+    crate::p2p::stun_nat::clear_keyed_nat_cache();
 }
 
 /// Runs (or returns cached) sub-25ms local UDP capability & route preflight.
@@ -539,9 +540,21 @@ pub(crate) fn bind_physical_or_any_v4_udp_socket(local_port: u16) -> Option<toki
     crate::discovery::disable_windows_udp_connreset_raw(&sref);
     let _ = s.set_reuse_address(true);
 
+    let android_net_bound = crate::p2p::android_net::bind_sockref_to_android_network(
+        &sref,
+        None,
+        Some(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))),
+        true,
+    );
+
     let mut bound = false;
     if let Some((local_ip, if_idx)) = crate::discovery::find_primary_physical_egress_v4_if_tun_active() {
-        crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+        let allow_if_pin = !cfg!(target_os = "android")
+            || android_net_bound
+            || !crate::discovery::is_any_tun_adapter_active();
+        if allow_if_pin && !android_net_bound {
+            crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+        }
         if local_port > 0 {
             let exact: SocketAddr = (local_ip, local_port).into();
             if s.bind(&exact.into()).is_ok() {
@@ -554,7 +567,7 @@ pub(crate) fn bind_physical_or_any_v4_udp_socket(local_port: u16) -> Option<toki
                 bound = true;
             }
         }
-        if !bound {
+        if !bound && !android_net_bound {
             crate::discovery::bind_ipv4_socket_to_interface(&sref, None);
         }
     }
@@ -786,7 +799,11 @@ const STUN_DNS_CACHE_TTL: Duration = Duration::from_secs(300);
 type StunFlightOutcome = Option<SocketAddr>;
 type StunFlightReceiver = watch::Receiver<Option<StunFlightOutcome>>;
 type StunFlightSlot = Mutex<Option<(u64, StunFlightReceiver)>>;
-type StunDnsCacheValue = (Vec<String>, Vec<SocketAddr>, Instant);
+type StunDnsCacheValue = (
+    Vec<String>,
+    Vec<(SocketAddr, crate::p2p::stun_nat::StunServerGroup)>,
+    Instant,
+);
 
 static STUN_CACHE: OnceLock<RwLock<Option<StunCacheEntry>>> = OnceLock::new();
 static STUN_DNS_CACHE: OnceLock<RwLock<Option<StunDnsCacheValue>>> = OnceLock::new();
@@ -1187,6 +1204,18 @@ pub(crate) async fn prewarm_stun_dns_cache() {
 }
 
 pub(crate) async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<SocketAddr> {
+    resolve_stun_server_targets_grouped(stun_servers)
+        .await
+        .into_iter()
+        .map(|(sa, _)| sa)
+        .collect()
+}
+
+/// Resolves STUN server hostnames/literals while preserving each endpoint's original
+/// [`crate::p2p::stun_nat::StunServerGroup`] (derived from its domain name before DNS lookup).
+pub(crate) async fn resolve_stun_server_targets_grouped(
+    stun_servers: &[String],
+) -> Vec<(SocketAddr, crate::p2p::stun_nat::StunServerGroup)> {
     let key: Vec<String> = stun_servers.iter().take(6).cloned().collect();
     if key.is_empty() {
         return Vec::new();
@@ -1197,22 +1226,24 @@ pub(crate) async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<So
         && *cached_key == key
         && ts.elapsed() < STUN_DNS_CACHE_TTL
         && !addrs.is_empty()
-        && addrs.iter().all(|a| !crate::ws::is_fake_tun_ipv4(a.ip()))
+        && addrs.iter().all(|(a, _)| !crate::ws::is_fake_tun_ipv4(a.ip()))
     {
         return addrs.clone();
     }
 
     let phys_bind = crate::discovery::find_primary_physical_egress_v4_if_tun_active();
-    let mut resolved = Vec::with_capacity(key.len());
+    let mut resolved: Vec<(SocketAddr, crate::p2p::stun_nat::StunServerGroup)> =
+        Vec::with_capacity(key.len());
     let mut dns_set = tokio::task::JoinSet::new();
     for host in &key {
+        let group = crate::p2p::stun_nat::StunServerGroup::from_host_hint(host);
         if let Ok(sa) = host.parse::<SocketAddr>() {
             if sa.is_ipv4()
                 && sa.port() > 0
                 && !crate::ws::is_fake_tun_ipv4(sa.ip())
-                && !resolved.iter().any(|a: &SocketAddr| a.ip() == sa.ip())
+                && !resolved.iter().any(|(a, _)| a.ip() == sa.ip())
             {
-                resolved.push(sa);
+                resolved.push((sa, group));
             }
             continue;
         }
@@ -1238,7 +1269,7 @@ pub(crate) async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<So
                 .into_iter()
                 .next()
             {
-                return Some(real_sa);
+                return Some((real_sa, group));
             }
             let os_cand = tokio::time::timeout(
                 Duration::from_millis(250),
@@ -1248,8 +1279,8 @@ pub(crate) async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<So
             .ok()
             .and_then(|r| r.ok())
             .and_then(|it| filter_public_stun_dns_addrs(it).into_iter().next());
-            if os_cand.is_some() {
-                return os_cand;
+            if let Some(sa) = os_cand {
+                return Some((sa, group));
             }
             // Router-level or unrecognized Fake-IP DNS intercepted `lookup_host`: bypass via direct UDP DNS.
             if phys_bind.is_none()
@@ -1266,16 +1297,17 @@ pub(crate) async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<So
                     .await,
                 )
                 .into_iter()
-                .next();
+                .next()
+                .map(|sa| (sa, group));
             }
             None
         });
     }
     while let Some(res) = dns_set.join_next().await {
-        if let Ok(Some(addr)) = res
-            && !resolved.iter().any(|a: &SocketAddr| a.ip() == addr.ip())
+        if let Ok(Some((addr, group))) = res
+            && !resolved.iter().any(|(a, _)| a.ip() == addr.ip())
         {
-            resolved.push(addr);
+            resolved.push((addr, group));
         }
     }
     if !resolved.is_empty() {
@@ -1286,7 +1318,12 @@ pub(crate) async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<So
     }
     STUN_FALLBACK_PUBLIC_V4_LITERALS
         .into_iter()
-        .map(|(oct, p)| SocketAddr::from((oct, p)))
+        .map(|(oct, p)| {
+            (
+                SocketAddr::from((oct, p)),
+                crate::p2p::stun_nat::StunServerGroup::GlobalAnycast,
+            )
+        })
         .collect()
 }
 
@@ -1443,15 +1480,17 @@ pub async fn discover_stun_report_on_udp_socket_with_extra(
         return NatProbeReport::default();
     }
 
-    let mut extra_resolved: Option<SocketAddr> = None;
+    let mut extra_resolved: Option<(SocketAddr, crate::p2p::stun_nat::StunServerGroup)> = None;
     if let Some(ext) = extra_stun_server.map(str::trim).filter(|s| !s.is_empty()) {
-        extra_resolved = resolve_extra_stun_server_addr(ext).await;
+        extra_resolved = resolve_extra_stun_server_addr(ext)
+            .await
+            .map(|sa| (sa, crate::p2p::stun_nat::StunServerGroup::from_host_hint(ext)));
     }
 
-    let allow_loopback = extra_resolved.is_some_and(|sa| sa.ip().is_loopback());
-    let stun_targets = if allow_loopback {
+    let allow_loopback = extra_resolved.is_some_and(|(sa, _)| sa.ip().is_loopback());
+    let stun_targets: Vec<(SocketAddr, crate::p2p::stun_nat::StunServerGroup)> = if allow_loopback {
         // Loopback self-hosted relay (local test / local tunnel): query only the local relay STUN port.
-        extra_resolved.into_iter().collect::<Vec<_>>()
+        extra_resolved.into_iter().collect()
     } else {
         let mut combined_hosts: Vec<String> = Vec::with_capacity(8);
         for sh_ep in registered_self_hosted_stun_servers() {
@@ -1471,24 +1510,30 @@ pub async fn discover_stun_report_on_udp_socket_with_extra(
                 }
             }
         }
-        let mut targets = resolve_stun_server_addrs(&combined_hosts).await;
-        if let Some(ext_sa) = extra_resolved
-            && !targets.iter().any(|a| a.ip() == ext_sa.ip() && a.port() == ext_sa.port())
+        let mut targets = resolve_stun_server_targets_grouped(&combined_hosts).await;
+        if let Some((ext_sa, ext_grp)) = extra_resolved
+            && !targets
+                .iter()
+                .any(|(a, _)| a.ip() == ext_sa.ip() && a.port() == ext_sa.port())
         {
-            targets.insert(0, ext_sa);
+            targets.insert(0, (ext_sa, ext_grp));
         }
         targets
     };
     if stun_targets.is_empty() {
         return NatProbeReport::default();
     }
-    let mut sent_reqs: Vec<(SocketAddr, [u8; 12], [u8; 20])> =
-        Vec::with_capacity(stun_targets.len().min(6));
-    for addr in stun_targets.into_iter().take(6) {
+    let mut sent_reqs: Vec<(
+        SocketAddr,
+        [u8; 12],
+        [u8; 20],
+        crate::p2p::stun_nat::StunServerGroup,
+    )> = Vec::with_capacity(stun_targets.len().min(6));
+    for (addr, group) in stun_targets.into_iter().take(6) {
         let txid: [u8; 12] = rand::random();
         let req = build_stun_binding_request(&txid);
         if sock.send_to(&req, addr).await.is_ok() {
-            sent_reqs.push((addr, txid, req));
+            sent_reqs.push((addr, txid, req, group));
         }
     }
     if sent_reqs.is_empty() {
@@ -1516,7 +1561,7 @@ pub async fn discover_stun_report_on_udp_socket_with_extra(
             StunWaitStep::Timeout => break,
             StunWaitStep::Retransmit => {
                 retransmitted = true;
-                for (idx, (addr, _, req)) in sent_reqs.iter().enumerate() {
+                for (idx, (addr, _, req, _)) in sent_reqs.iter().enumerate() {
                     if !observed.iter().any(|(i, _, _)| *i == idx) {
                         let _ = sock.send_to(req, *addr).await;
                     }
@@ -1535,7 +1580,7 @@ pub async fn discover_stun_report_on_udp_socket_with_extra(
         let matched = sent_reqs
             .iter()
             .enumerate()
-            .find_map(|(idx, (_, txid, _))| {
+            .find_map(|(idx, (_, txid, _, _))| {
                 parse_stun_binding_response(&buf[..n], txid).map(|m| (idx, m))
             });
         if let Some((idx, mapped)) = matched
@@ -1577,22 +1622,57 @@ pub async fn discover_stun_report_on_udp_socket_with_extra(
         return NatProbeReport::default();
     }
     observed.sort_by_key(|(idx, _, _)| *idx);
-    let ordered_addrs: Vec<SocketAddr> = observed.iter().map(|(_, sa, _)| *sa).collect();
-    let mut indexed_for_stride: Vec<(usize, SocketAddr)> = observed
+    let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+    let local_ips = crate::p2p::stun_nat::collect_all_local_interface_ips();
+    let env_snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+    let stun_samples: Vec<crate::p2p::stun_nat::StunSample> = observed
         .iter()
         .filter(|(_, _, is_retx)| !*is_retx)
-        .map(|&(idx, sa, _)| (idx, sa))
+        .map(|&(idx, sa, _)| {
+            let group = sent_reqs
+                .get(idx)
+                .map(|(_, _, _, grp)| *grp)
+                .unwrap_or(crate::p2p::stun_nat::StunServerGroup::DomesticDirect);
+            crate::p2p::stun_nat::StunSample {
+                send_idx: idx,
+                group,
+                mapped_addr: sa,
+                via_tun_socket: false,
+            }
+        })
         .collect();
-    if indexed_for_stride.len() < 2 {
-        indexed_for_stride = observed.iter().map(|&(idx, sa, _)| (idx, sa)).collect();
-    }
-    let local_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
-    let local_ips: Vec<IpAddr> = crate::discovery::detect_local_lan_ips(0)
-        .into_iter()
-        .filter_map(|s| s.parse::<IpAddr>().ok())
-        .collect();
-    let (behavior, stride) =
-        classify_nat_behavior_indexed(&indexed_for_stride, local_port, &local_ips);
+    let sample_slice = if stun_samples.len() >= 2 {
+        stun_samples
+    } else {
+        observed
+            .iter()
+            .map(|&(idx, sa, _)| {
+                let group = sent_reqs
+                    .get(idx)
+                    .map(|(_, _, _, grp)| *grp)
+                    .unwrap_or(crate::p2p::stun_nat::StunServerGroup::DomesticDirect);
+                crate::p2p::stun_nat::StunSample {
+                    send_idx: idx,
+                    group,
+                    mapped_addr: sa,
+                    via_tun_socket: false,
+                }
+            })
+            .collect()
+    };
+    let keyed_rep = crate::p2p::stun_nat::classify_stun_observations_majority(
+        &sample_slice,
+        local_port,
+        &local_ips,
+        None,
+        env_snap.has_forward_proxy_tun,
+    );
+    let ordered_addrs = if keyed_rep.verified_mapped_addrs.is_empty() {
+        observed.iter().map(|(_, sa, _)| *sa).collect::<Vec<_>>()
+    } else {
+        keyed_rep.verified_mapped_addrs
+    };
+    let (behavior, stride) = (keyed_rep.behavior, keyed_rep.stride);
 
     let mut out: Vec<SocketAddr> = Vec::with_capacity(8);
     for sa in &ordered_addrs {

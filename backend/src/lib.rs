@@ -37,6 +37,7 @@ pub mod plugin_host;
 pub mod port_mapping;
 #[cfg(feature = "cloud")]
 pub mod qr_login;
+pub mod session_orchestrator;
 pub mod ssh_fallback;
 pub mod thread_guard;
 pub mod totp_ops;
@@ -1410,7 +1411,8 @@ impl RemoteAppState {
 
         let clean_direct = direct_addr
             .or_else(|| {
-                let a = client.addr.trim();
+                let active = client.active_addr();
+                let a = active.trim();
                 if !a.is_empty()
                     && !a.starts_with("relay://")
                     && !a.starts_with("ws://")
@@ -3769,5 +3771,23 @@ mod tests {
         assert_eq!(from_v2.hybrid_gfx_max_patch_kbps, 8000);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(target_os = "android")]
+mod android_topology_jni {
+    use jni::JNIEnv;
+    use jni::objects::{JClass, JString};
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_kukuvm_remote_KukuNetworkTopologyMonitor_nativeOnAndroidNetworksChanged(
+        mut env: JNIEnv<'_>,
+        _class: JClass<'_>,
+        snapshot_json: JString<'_>,
+    ) {
+        if let Ok(raw) = env.get_string(&snapshot_json) {
+            let json_str: String = raw.into();
+            let _ = kuku_remote::p2p::android_net::update_android_networks_from_json(&json_str);
+        }
     }
 }

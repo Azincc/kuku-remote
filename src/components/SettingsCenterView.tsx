@@ -7864,7 +7864,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           }
                           onUpdatePolicy={(opts) => remoteApi.setHostTotpPolicy(opts)}
                           onCopySecret={async (secret) => {
-                            await copyTextSafe(secret);
+                            const ok = await copyTextSafe(secret);
+                            if (!ok) {
+                              throw new Error("clipboard_copy_failed");
+                            }
                           }}
                         />
                         </div>

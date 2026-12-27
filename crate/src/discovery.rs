@@ -575,6 +575,12 @@ pub fn bind_physical_lan_udp_for_iface(iface: &PhysicalLanIfaceV4) -> Option<Udp
     let _ = sock.set_nonblocking(true);
     let sock_ref = socket2::SockRef::from(&sock);
     disable_windows_udp_connreset_raw(&sock_ref);
+    let _ = crate::p2p::android_net::bind_sockref_to_android_network(
+        &sock_ref,
+        Some(std::net::IpAddr::V4(iface.ip)),
+        None,
+        true,
+    );
     let allow_if_pin = !cfg!(target_os = "android") || !is_any_tun_adapter_active();
     if allow_if_pin {
         bind_ipv4_socket_to_interface(&sock_ref, iface.if_idx);
@@ -3002,15 +3008,46 @@ fn cached_primary_physical_egress_v4_with_cellular()
 /// When a userspace VPN/Proxy TUN interface (`utun*` / `tun*` / `Wintun` / `198.18.0.0/15` Fake-IP TUN)
 /// is active on the host, returns the primary physical Ethernet/Wi-Fi (or mobile cellular WWAN when
 /// Wi-Fi/Ethernet is offline) NIC `(local_ipv4, optional_ifindex)`.
+///
+/// Pure SD-WAN overlays (Tailscale, EasyTier, ZeroTier, WireGuard, Radmin) without a default-hijack
+/// `ForwardProxyTun` return `None` so OS routing and MagicDNS/corporate split-DNS remain untouched.
 pub fn find_primary_physical_egress_v4_if_tun_active() -> Option<(std::net::Ipv4Addr, Option<u32>)> {
+    let snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+    if !snap.has_forward_proxy_tun && snap.has_sdwan_overlay {
+        return None;
+    }
+    if snap.has_forward_proxy_tun
+        && let Some(phys) =
+            snap.primary_physical_egress_for(std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), true)
+        && let std::net::IpAddr::V4(v4) = phys.addr
+    {
+        return Some((v4, phys.if_index));
+    }
     cached_primary_physical_egress_v4_with_cellular().map(|(ip, idx, _)| (ip, idx))
 }
 
 /// Target-aware variant of [`find_primary_physical_egress_v4_if_tun_active`]: never returns a
-/// cellular WWAN interface for private RFC1918 LAN targets.
+/// cellular WWAN interface for private RFC1918 LAN targets, and never returns physical egress for
+/// SD-WAN overlay destinations (`100.64/10`, `26.0.0.0/8`, `/32` EasyTier/WireGuard routes).
 pub fn find_primary_physical_egress_v4_for_target_if_tun_active(
     target: std::net::Ipv4Addr,
 ) -> Option<(std::net::Ipv4Addr, Option<u32>)> {
+    let snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+    match snap.decide_target_route(std::net::IpAddr::V4(target)) {
+        crate::p2p::topology::TargetRouteDecision::SdWanOverlay { .. } => return None,
+        crate::p2p::topology::TargetRouteDecision::DirectPhysicalLan {
+            local_ip: std::net::IpAddr::V4(v4),
+            if_index,
+            ..
+        } => return Some((v4, if_index)),
+        crate::p2p::topology::TargetRouteDecision::PhysicalWanBypass {
+            local_ip: std::net::IpAddr::V4(v4),
+            if_index,
+            ..
+        } => return Some((v4, if_index)),
+        _ if !snap.has_forward_proxy_tun && snap.has_sdwan_overlay => return None,
+        _ => {}
+    }
     select_physical_egress_v4_for_target(cached_primary_physical_egress_v4_with_cellular(), target)
 }
 
@@ -3018,6 +3055,19 @@ pub fn find_primary_physical_egress_v4_for_target_if_tun_active(
 /// returns the primary physical Ethernet/Wi-Fi NIC's Global Unicast IPv6 `(local_ipv6, optional_ifindex)`
 /// so outbound IPv6 P2P TCP/UDP sockets bind directly to the ISP IPv6 interface instead of TUN routes.
 pub fn find_primary_physical_egress_v6_if_tun_active() -> Option<(std::net::Ipv6Addr, Option<u32>)> {
+    let snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+    if !snap.has_forward_proxy_tun && snap.has_sdwan_overlay {
+        return None;
+    }
+    if snap.has_forward_proxy_tun
+        && let Some(phys) = snap.primary_physical_egress_for(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)),
+            true,
+        )
+        && let std::net::IpAddr::V6(v6) = phys.addr
+    {
+        return Some((v6, phys.if_index));
+    }
     let cache = PRIMARY_PHYS_EGRESS_V6_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(guard) = cache.lock()
         && let Some((ts, cached)) = *guard
@@ -3218,8 +3268,18 @@ pub fn find_local_physical_lan_bind_v4(
         || (!peer_v4.is_private() && !peer_v4.is_link_local())
         || (po[0] == 198 && (po[1] == 18 || po[1] == 19))
         || is_cgnat_or_sdwan_ipv4(peer_v4)
+        || po[0] == 26
     {
         return None;
+    }
+    let snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+    if let crate::p2p::topology::TargetRouteDecision::DirectPhysicalLan {
+        local_ip: std::net::IpAddr::V4(local_v4),
+        if_index,
+        ..
+    } = snap.decide_target_route(std::net::IpAddr::V4(peer_v4))
+    {
+        return Some((local_v4, if_index));
     }
     #[cfg(unix)]
     {
@@ -3355,6 +3415,15 @@ pub fn find_local_virtual_nic_bind_v4(
     if peer_v4.is_loopback() || peer_v4.is_broadcast() || !is_usable_lan_ipv4(peer_v4) {
         return None;
     }
+    let snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+    if let crate::p2p::topology::TargetRouteDecision::SdWanOverlay {
+        local_ip: Some(std::net::IpAddr::V4(local_v4)),
+        if_index,
+        ..
+    } = snap.decide_target_route(std::net::IpAddr::V4(peer_v4))
+    {
+        return Some((local_v4, if_index));
+    }
     #[cfg(unix)]
     {
         let peer_u32 = u32::from_be_bytes(peer_v4.octets());
@@ -3461,9 +3530,20 @@ pub fn rfc1918_campus_class_id(ip: std::net::Ipv4Addr) -> Option<u8> {
 }
 
 /// Returns `true` when outbound sockets to `v4` (public unicast OR L3-routed private RFC1918
-/// campus addresses not belonging to an explicit virtual NIC or unowned VPN TUN pool) should bind
-/// to the primary physical egress NIC whenever a userspace VPN/proxy TUN adapter is active.
+/// campus addresses not belonging to an explicit virtual NIC, Radmin `26.0.0.0/8`, or unowned VPN
+/// TUN pool) should bind to the primary physical egress NIC whenever a userspace proxy TUN adapter
+/// is active.
 pub fn should_bypass_tun_for_v4(v4: std::net::Ipv4Addr) -> bool {
+    if v4.octets()[0] == 26 || is_cgnat_or_sdwan_ipv4(v4) {
+        return false;
+    }
+    let snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
+    if snap
+        .decide_target_route(std::net::IpAddr::V4(v4))
+        .is_sdwan_overlay()
+    {
+        return false;
+    }
     if crate::ws::is_public_unicast_ipv4(v4) {
         return true;
     }
@@ -3484,6 +3564,9 @@ pub(crate) fn should_bypass_tun_for_v4_with_context(
     tun_172_19_ips: &[std::net::Ipv4Addr],
     has_virtual_route: bool,
 ) -> bool {
+    if has_virtual_route || v4.octets()[0] == 26 || is_cgnat_or_sdwan_ipv4(v4) {
+        return false;
+    }
     if crate::ws::is_public_unicast_ipv4(v4) {
         return true;
     }
@@ -4054,9 +4137,7 @@ pub fn detect_global_direct_ipv6_ips(port: u16) -> Vec<String> {
         .collect()
 }
 
-/// Invalidates the process-wide `detect_local_lan_ips` raw IP cache, `/64` IPv6 prefix cache,
-/// and physical egress NIC caches so interface transitions immediately re-query OS network adapters.
-pub fn invalidate_local_lan_ip_cache() {
+pub(crate) fn clear_legacy_discovery_caches_internal() {
     if let Some(lock) = LOCAL_LAN_RAW_IPS_CACHE.get()
         && let Ok(mut g) = lock.lock()
     {
@@ -4092,6 +4173,11 @@ pub fn invalidate_local_lan_ip_cache() {
     {
         *g = None;
     }
+    if let Some(lock_tun_state) = LOCAL_TUN_INTERFACE_STATE_CACHE.get()
+        && let Ok(mut g) = lock_tun_state.lock()
+    {
+        *g = None;
+    }
     #[cfg(unix)]
     if let Some(u4_lock) = UNIX_IPV4_IFACES_CACHE.get()
         && let Ok(mut g) = u4_lock.lock()
@@ -4109,6 +4195,14 @@ pub fn invalidate_local_lan_ip_cache() {
     {
         *w = None;
     }
+}
+
+/// Invalidates the process-wide `NetworkEnvManager` epoch and all derived discovery / egress
+/// caches so interface transitions immediately re-query OS network adapters.
+pub fn invalidate_local_lan_ip_cache() {
+    clear_legacy_discovery_caches_internal();
+    let _ = crate::p2p::env::NetworkEnvManager::global()
+        .notify_os_route_changed("invalidate_local_lan_ip_cache");
 }
 
 fn probe_udp_route_v4(target: SocketAddr) -> Option<std::net::Ipv4Addr> {

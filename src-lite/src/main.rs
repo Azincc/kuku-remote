@@ -1056,7 +1056,7 @@ impl KuKuLiteApp {
                         && s.session_uid == session_uid
                         && s.client.is_connected()
                 }) {
-                    let prev_transport = sess.transport_kind;
+                    let prev_transport = sess.client.active_transport_kind();
                     let host_name = sess.host_name.clone();
                     sess.apply_hot_upgraded_client(
                         Arc::clone(&new_cli),
@@ -1067,15 +1067,16 @@ impl KuKuLiteApp {
                         tx,
                     );
                     backend.clear_silent_upgrade_backoff(&host_id);
+                    let active_addr = new_cli.active_addr();
                     if transport_kind == kuku_proto::TransportPathKind::DirectP2p
-                        && !new_cli.addr.trim().is_empty()
-                        && !new_cli.addr.starts_with("ws")
-                        && !new_cli.addr.starts_with("peer:")
+                        && !active_addr.trim().is_empty()
+                        && !active_addr.starts_with("ws")
+                        && !active_addr.starts_with("peer:")
                     {
                         let derived_code = kuku_proto::derive_peer_code(&host_id);
                         let mut candidates = new_cli.peer_candidate_addrs().to_vec();
                         if let Some(direct_norm) =
-                            kuku_remote::vault::normalize_direct_endpoint_candidate(&new_cli.addr)
+                            kuku_remote::vault::normalize_direct_endpoint_candidate(&active_addr)
                             && !candidates.iter().any(|c| c.eq_ignore_ascii_case(&direct_norm))
                         {
                             candidates.push(direct_norm);
@@ -2779,7 +2780,8 @@ impl App for KuKuLiteApp {
                 .iter()
                 .filter(|s| {
                     !s.is_hibernated()
-                        && s.transport_kind != kuku_proto::TransportPathKind::DirectP2p
+                        && s.client.active_transport_kind()
+                            != kuku_proto::TransportPathKind::DirectP2p
                         && s.client.is_connected()
                         && self.state.backend.device_route_override(&s.host_id)
                             != Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay)

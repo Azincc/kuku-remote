@@ -81,33 +81,13 @@ pub(crate) fn build_connected_host_view(
     transport_kind: TransportPathKind,
     policy: EntitlementPolicy,
 ) -> ConnectedHostView {
-    let direct_network = if transport_kind == TransportPathKind::DirectP2p {
-        client.direct_network()
-    } else {
-        None
-    };
-    let live_rtt = client.live_rtt_ms();
-    let rtt_ms = if live_rtt > 0 {
-        live_rtt
-    } else {
-        client.handshake_rtt_ms
-    };
-    ConnectedHostView {
-        host_id: client.host_id.clone(),
-        host_name: client.current_host_name(),
-        host_platform: client.host_platform.clone(),
-        addr,
+    kuku_remote_backend::session_orchestrator::build_live_connected_host_view(
+        client,
+        Some(addr),
         connected,
-        transport_kind,
-        rtt_ms,
+        Some(transport_kind),
         policy,
-        targets: client.cached_targets(),
-        host_app_version: client.host_app_version(),
-        supports_remote_ota: client.supports_remote_ota(),
-        is_lan: direct_network.is_some_and(kuku_remote::DirectNetwork::is_lan),
-        direct_network,
-        effective_encryption_mode: client.effective_encryption_mode,
-    }
+    )
 }
 
 fn spawn_client_control_event_forwarder(app: &AppHandle, client: &Arc<KrpRemoteClient>) {
@@ -307,16 +287,16 @@ fn emit_hosts_transport_updated(
     promoted_from: Option<TransportPathKind>,
 ) {
     use tauri::Emitter as _;
-    let direct_network = client.direct_network();
+    let direct_network = client.active_direct_network();
     let _ = app.emit(
         "remote-hosts-transport-updated",
         serde_json::json!({
             "host_id": client.host_id,
-            "transport_kind": client.transport_kind,
+            "transport_kind": client.active_transport_kind(),
             "is_lan": direct_network.is_some_and(kuku_remote::DirectNetwork::is_lan),
             "direct_network": direct_network,
-            "effective_encryption_mode": client.effective_encryption_mode,
-            "addr": client.addr,
+            "effective_encryption_mode": client.active_effective_encryption_mode(),
+            "addr": client.active_addr(),
             "promoted_from": promoted_from,
         }),
     );
@@ -687,7 +667,7 @@ async fn connect_self_hosted_room_node_inner(
 
     let view = build_connected_host_view(
         &client,
-        client.addr.clone(),
+        client.active_addr(),
         client.is_connected(),
         transport_kind,
         client.cached_policy(),
@@ -852,9 +832,10 @@ fn finalize_peer_id_connect(
         }
         return Err(err);
     }
+    let active_client_addr = client.active_addr();
     let view = build_connected_host_view(
         &client,
-        client.addr.clone(),
+        active_client_addr.clone(),
         client.is_connected(),
         transport_kind,
         client.cached_policy(),
@@ -866,7 +847,7 @@ fn finalize_peer_id_connect(
     };
     let bm_addr = format_bookmark_addr_for_connection(
         transport_kind,
-        &client.addr,
+        &active_client_addr,
         &effective_code,
     );
     let bm_pin = (!client.trusted_device_enrolled)
@@ -874,9 +855,12 @@ fn finalize_peer_id_connect(
         .flatten();
     let mut candidate_addrs = client.peer_candidate_addrs().to_vec();
     if transport_kind == TransportPathKind::DirectP2p
-        && !client.addr.trim().to_ascii_lowercase().starts_with("udp://")
+        && !active_client_addr
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("udp://")
         && let Some(direct_norm) =
-            kuku_remote::vault::normalize_direct_endpoint_candidate(&client.addr)
+            kuku_remote::vault::normalize_direct_endpoint_candidate(&active_client_addr)
         && !candidate_addrs
             .iter()
             .any(|c| c.eq_ignore_ascii_case(&direct_norm))
@@ -1103,8 +1087,9 @@ async fn try_direct_lan_peer_connect_by_code(
                             kuku_remote::is_lan_only_allowed_ip_with_policy(sa.ip(), allow_overlay)
                         })
                         .unwrap_or_else(|| {
+                            let active = client.active_addr();
                             kuku_remote::is_lan_only_allowed_peer_desc_with_policy(
-                                &client.addr,
+                                &active,
                                 allow_overlay,
                             )
                         });
@@ -1113,7 +1098,7 @@ async fn try_direct_lan_peer_connect_by_code(
                         continue;
                     }
                 }
-                let lease_addr = client.addr.clone();
+                let lease_addr = client.active_addr();
                 match finalize_peer_id_connect(
                     state,
                     app,
@@ -1194,9 +1179,9 @@ async fn connect_private_cloud_peer_id_inner(
         kuku_remote_backend::ops::ensure_not_circular_control_target(&state, &c.host_id)?;
         return Ok(build_connected_host_view(
             c,
-            c.addr.clone(),
+            c.active_addr(),
             true,
-            c.transport_kind,
+            c.active_transport_kind(),
             c.cached_policy(),
         ));
     }
@@ -1524,7 +1509,8 @@ async fn connect_private_cloud_peer_id_attempt(
         }
     };
 
-    let lease_addr = (transport_kind == TransportPathKind::DirectP2p).then(|| client.addr.clone());
+    let lease_addr =
+        (transport_kind == TransportPathKind::DirectP2p).then(|| client.active_addr());
     finalize_peer_id_connect(
         state,
         app,
@@ -1636,9 +1622,9 @@ async fn smart_connect_mesh_node_inner(
         if !force_reconnect.unwrap_or(false) || replaced_while_waiting {
             return Ok(build_connected_host_view(
                 existing,
-                existing.addr.clone(),
+                existing.active_addr(),
                 true,
-                existing.transport_kind,
+                existing.active_transport_kind(),
                 existing.cached_policy(),
             ));
         }
@@ -1959,9 +1945,10 @@ async fn smart_connect_mesh_node_inner(
         return Err(format!("kicked_by_host_user: {reason}"));
     }
 
+    let active_client_addr = client.active_addr();
     let view = build_connected_host_view(
         &client,
-        client.addr.clone(),
+        active_client_addr.clone(),
         client.is_connected(),
         transport_kind,
         client.cached_policy(),
@@ -1975,14 +1962,17 @@ async fn smart_connect_mesh_node_inner(
         let derived_code = kuku_proto::derive_peer_code(&client.host_id);
         let bm_addr = format_bookmark_addr_for_connection(
             transport_kind,
-            &client.addr,
+            &active_client_addr,
             &derived_code,
         );
         let mut candidate_addrs = client.peer_candidate_addrs().to_vec();
         if transport_kind == TransportPathKind::DirectP2p
-            && !client.addr.trim().to_ascii_lowercase().starts_with("udp://")
+            && !active_client_addr
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("udp://")
             && let Some(direct_norm) =
-                kuku_remote::vault::normalize_direct_endpoint_candidate(&client.addr)
+                kuku_remote::vault::normalize_direct_endpoint_candidate(&active_client_addr)
             && !candidate_addrs
                 .iter()
                 .any(|c| c.eq_ignore_ascii_case(&direct_norm))
@@ -2009,7 +1999,7 @@ async fn smart_connect_mesh_node_inner(
     } else {
         let was_recently_direct = existing_live_for_clone
             .as_ref()
-            .is_some_and(|c| c.transport_kind == TransportPathKind::DirectP2p)
+            .is_some_and(|c| c.active_transport_kind() == TransportPathKind::DirectP2p)
             || kuku_remote::cloud::has_recent_direct_p2p_hint(&client.host_id);
         record_initial_relay_fallback_backoff(&state, &client.host_id, was_recently_direct);
     }
@@ -2381,10 +2371,12 @@ fn resolve_known_host_id_for_addr(state: &RemoteAppState, clean_addr: &str) -> O
     }
     if let Some(hid) = state.clients.lock().ok().and_then(|map| {
         map.values()
-            .find(|c| c.is_connected() && matches_addr(&c.addr) && !c.host_id.trim().is_empty())
+            .find(|c| {
+                c.is_connected() && matches_addr(&c.active_addr()) && !c.host_id.trim().is_empty()
+            })
             .or_else(|| {
                 map.values()
-                    .find(|c| matches_addr(&c.addr) && !c.host_id.trim().is_empty())
+                    .find(|c| matches_addr(&c.active_addr()) && !c.host_id.trim().is_empty())
             })
             .map(|c| c.host_id.trim().to_owned())
     }) {
@@ -2459,17 +2451,18 @@ async fn connect_remote_host_inner(
     }
     if let Ok(map) = state.clients.lock()
         && let Some(existing) = map.values().find(|c| {
+            let cur_addr = c.active_addr();
             c.is_connected()
-                && (c.addr == clean_addr
-                    || c.addr == format!("udp://{clean_addr}")
+                && (cur_addr == clean_addr
+                    || cur_addr == format!("udp://{clean_addr}")
                     || (is_auto && known_hid_for_addr.as_deref() == Some(c.host_id.as_str())))
         })
     {
         return Ok(build_connected_host_view(
             existing,
-            existing.addr.clone(),
+            existing.active_addr(),
             true,
-            existing.transport_kind,
+            existing.active_transport_kind(),
             existing.cached_policy(),
         ));
     }
@@ -3078,7 +3071,7 @@ async fn connect_remote_host_inner(
         &client,
         effective_addr.clone(),
         client.is_connected(),
-        client.transport_kind,
+        client.active_transport_kind(),
         client.cached_policy(),
     );
 
@@ -3357,9 +3350,9 @@ pub fn list_connected_hosts(
         .map(|c| {
             build_connected_host_view(
                 c,
-                c.addr.clone(),
+                c.active_addr(),
                 true,
-                c.transport_kind,
+                c.active_transport_kind(),
                 c.cached_policy(),
             )
         })
@@ -3886,27 +3879,7 @@ fn silent_upgrade_initial_frame_timeout(is_lan: bool) -> std::time::Duration {
 fn collect_silent_upgrade_bookmark_addrs(
     bm: &kuku_remote::vault::SavedHostBookmark,
 ) -> (Vec<String>, Vec<String>) {
-    let mut lan_addrs = Vec::new();
-    let mut wan_addrs = Vec::new();
-    for ep in &bm.endpoints {
-        let Some(norm) = kuku_remote::vault::normalize_direct_endpoint_candidate(&ep.addr) else {
-            continue;
-        };
-        match ep.scope {
-            kuku_remote::vault::SavedHostEndpointScope::LocalLan
-            | kuku_remote::vault::SavedHostEndpointScope::OverlayMesh => {
-                if !lan_addrs.iter().any(|a: &String| a.eq_ignore_ascii_case(&norm)) {
-                    lan_addrs.push(norm);
-                }
-            }
-            kuku_remote::vault::SavedHostEndpointScope::Custom => {
-                if !wan_addrs.iter().any(|a: &String| a.eq_ignore_ascii_case(&norm)) {
-                    wan_addrs.push(norm);
-                }
-            }
-        }
-    }
-    (lan_addrs, wan_addrs)
+    kuku_remote_backend::session_orchestrator::collect_silent_upgrade_bookmark_addrs(bm)
 }
 
 fn recovered_direct_p2p_view_if_superseded(
@@ -3919,13 +3892,13 @@ fn recovered_direct_p2p_view_if_superseded(
     let cur_ptr = Arc::as_ptr(cur) as usize;
     if Some(cur_ptr) != prev_client_ptr
         && cur.is_connected()
-        && cur.transport_kind == TransportPathKind::DirectP2p
+        && cur.active_transport_kind() == TransportPathKind::DirectP2p
     {
         Some(build_connected_host_view(
             cur,
-            cur.addr.clone(),
+            cur.active_addr(),
             true,
-            cur.transport_kind,
+            cur.active_transport_kind(),
             cur.cached_policy(),
         ))
     } else {
@@ -3952,13 +3925,13 @@ fn install_connected_client_unless_recovered_direct_p2p(
             let cur_ptr = Arc::as_ptr(cur) as usize;
             if Some(cur_ptr) != prev_client_ptr
                 && cur.is_connected()
-                && cur.transport_kind == TransportPathKind::DirectP2p
+                && cur.active_transport_kind() == TransportPathKind::DirectP2p
             {
                 let view = build_connected_host_view(
                     cur,
-                    cur.addr.clone(),
+                    cur.active_addr(),
                     true,
-                    cur.transport_kind,
+                    cur.active_transport_kind(),
                     cur.cached_policy(),
                 );
                 drop(map);
@@ -4034,7 +4007,7 @@ async fn reconnect_host_via_relay_inner(
     if let Ok(map) = state.clients.lock()
         && let Some(existing) = map.get(&clean_hid)
         && existing.is_connected()
-        && existing.transport_kind == TransportPathKind::DirectP2p
+        && existing.active_transport_kind() == TransportPathKind::DirectP2p
     {
         if existing.frames.has_decodable_initial_frame()
             || existing.frames.ever_received_decodable_frame()
@@ -4146,7 +4119,7 @@ async fn reconnect_host_via_relay_inner(
                 }
                 let view = build_connected_host_view(
                     &client,
-                    client.addr.clone(),
+                    client.active_addr(),
                     client.is_connected(),
                     TransportPathKind::SelfHostedRelay,
                     client.cached_policy(),
@@ -4385,9 +4358,9 @@ async fn reconnect_host_via_relay_inner(
                     }
                     let view = build_connected_host_view(
                         &client,
-                        client.addr.clone(),
+                        client.active_addr(),
                         client.is_connected(),
-                        client.transport_kind,
+                        client.active_transport_kind(),
                         ticket.policy,
                     );
                     state.record_authorized_session_lease(
@@ -4736,10 +4709,12 @@ async fn try_silent_upgrade_connection_inner(
     ensure_active_cloud_lease_synced(&state);
 
     let did_nic_change = nic_changed.unwrap_or(false);
+    let current_kind = existing.active_transport_kind();
+    let current_addr = existing.active_addr();
 
     // Case A: Already on DirectP2p
-    if existing.transport_kind == TransportPathKind::DirectP2p {
-        let on_private_lan = is_private_lan_endpoint_str(&existing.addr);
+    if current_kind == TransportPathKind::DirectP2p {
+        let on_private_lan = is_private_lan_endpoint_str(&current_addr);
         if on_private_lan {
             maybe_rebind_udp_throttled(&state, clean_hid, &existing, did_nic_change);
             return Ok(None);
@@ -4748,6 +4723,47 @@ async fn try_silent_upgrade_connection_inner(
         // silently check if the host is reachable directly on local physical LAN!
         if did_nic_change {
             kuku_remote::invalidate_udp_preflight_cache();
+            if let Some(lan_addr) =
+                kuku_remote::discovery::probe_lan_peer_instant(clean_hid, &[], 180).await
+            {
+                match kuku_remote_backend::session_orchestrator::try_inband_or_prepare_silent_upgrade(
+                    &existing,
+                    Some(&lan_addr),
+                )
+                .await
+                {
+                    kuku_remote_backend::session_orchestrator::SilentUpgradePrecheck::UpgradedInPlace(
+                        snap,
+                    ) => {
+                        state.record_authorized_session_lease(
+                            &existing,
+                            Some(snap.addr.clone()),
+                            None,
+                            None,
+                            None,
+                        );
+                        state.clear_silent_upgrade_backoff(clean_hid);
+                        emit_hosts_transport_updated(&app, &existing, Some(current_kind));
+                        let view = build_connected_host_view(
+                            &existing,
+                            snap.addr,
+                            existing.is_connected(),
+                            TransportPathKind::DirectP2p,
+                            existing.cached_policy(),
+                        );
+                        return Ok(Some(view));
+                    }
+                    kuku_remote_backend::session_orchestrator::SilentUpgradePrecheck::DeferredForLiveWorkloads => {
+                        maybe_rebind_udp_throttled(&state, clean_hid, &existing, did_nic_change);
+                        return Ok(None);
+                    }
+                    kuku_remote_backend::session_orchestrator::SilentUpgradePrecheck::ProceedWithDirectProbe => {}
+                }
+            }
+            if existing.has_disruptive_live_workloads() {
+                maybe_rebind_udp_throttled(&state, clean_hid, &existing, did_nic_change);
+                return Ok(None);
+            }
             let pin_opt = security_pin
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| {
@@ -4825,11 +4841,15 @@ async fn try_silent_upgrade_connection_inner(
                     }
                     let view = build_connected_host_view(
                         &lan_client,
-                        lan_client.addr.clone(),
+                        lan_client.active_addr(),
                         lan_client.is_connected(),
                         TransportPathKind::DirectP2p,
                         lan_client.cached_policy(),
                     );
+                    if existing.has_disruptive_live_workloads() {
+                        lan_client.disconnect();
+                        return Ok(None);
+                    }
                     let host_conn_lock = state.connect_lock_for(clean_hid);
                     let Ok(_host_guard) = host_conn_lock.try_lock() else {
                         lan_client.disconnect();
@@ -4849,13 +4869,13 @@ async fn try_silent_upgrade_connection_inner(
                         spawn_client_control_event_forwarder(&app, &lan_client);
                         state.record_authorized_session_lease(
                             &lan_client,
-                            Some(lan_client.addr.clone()),
+                            Some(lan_client.active_addr()),
                             None,
                             None,
                             None,
                         );
                         state.clear_silent_upgrade_backoff(clean_hid);
-                        let prev_kind = existing.transport_kind;
+                        let prev_kind = existing.active_transport_kind();
                         existing.disconnect();
                         spawn_port_mapping_reconcile_and_disconnect_watch(&app, &lan_client);
                         emit_hosts_transport_updated(&app, &lan_client, Some(prev_kind));
@@ -4920,6 +4940,41 @@ async fn try_silent_upgrade_connection_inner(
             maybe_rebind_udp_throttled(&state, clean_hid, &existing, false);
             return Ok(None);
         }
+    }
+
+    // Prefer zero-disconnect in-band `PathManager` migration whenever the host supports
+    // `KRP_HELLO_FLAG_INBAND_PATH_MIGRATION` (safe even with active port forwards/PTYs/uploads!),
+    // and defer legacy client replacement whenever `has_disruptive_live_workloads()` is active.
+    match kuku_remote_backend::session_orchestrator::try_inband_or_prepare_silent_upgrade(
+        &existing, None,
+    )
+    .await
+    {
+        kuku_remote_backend::session_orchestrator::SilentUpgradePrecheck::UpgradedInPlace(snap) => {
+            state.clear_handoff_grace(clean_hid);
+            state.record_authorized_session_lease(
+                &existing,
+                Some(snap.addr.clone()),
+                None,
+                None,
+                None,
+            );
+            state.clear_silent_upgrade_backoff(clean_hid);
+            clear_direct_p2p_media_blackholed(clean_hid);
+            emit_hosts_transport_updated(&app, &existing, Some(current_kind));
+            let view = build_connected_host_view(
+                &existing,
+                snap.addr,
+                existing.is_connected(),
+                TransportPathKind::DirectP2p,
+                existing.cached_policy(),
+            );
+            return Ok(Some(view));
+        }
+        kuku_remote_backend::session_orchestrator::SilentUpgradePrecheck::DeferredForLiveWorkloads => {
+            return Ok(None);
+        }
+        kuku_remote_backend::session_orchestrator::SilentUpgradePrecheck::ProceedWithDirectProbe => {}
     }
 
     let pin_opt = security_pin
@@ -5006,24 +5061,30 @@ async fn try_silent_upgrade_connection_inner(
         }
     });
 
-    let same_lan_peer = kuku_remote::is_endpoint_on_local_lan(&existing.addr, existing.via_relay)
-        || probe_node
-            .lan_addrs
-            .iter()
-            .any(|a| kuku_remote::is_endpoint_on_local_lan(a, false));
+    let existing_active_addr = existing.active_addr();
+    let existing_active_kind = existing.active_transport_kind();
+    let same_lan_peer = kuku_remote::is_endpoint_on_local_lan(
+        &existing_active_addr,
+        existing.active_via_relay(),
+    ) || probe_node
+        .lan_addrs
+        .iter()
+        .any(|a| kuku_remote::is_endpoint_on_local_lan(a, false));
 
-    let active_sh_id = (existing.transport_kind == TransportPathKind::SelfHostedRelay).then(|| {
-        let relays = state
-            .self_hosted_relays
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        kuku_remote::cloud::match_self_hosted_relay_id_by_addr(
-            &relays,
-            active_sh.as_ref(),
-            &existing.addr,
-        )
-    }).flatten();
+    let active_sh_id = (existing_active_kind == TransportPathKind::SelfHostedRelay)
+        .then(|| {
+            let relays = state
+                .self_hosted_relays
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            kuku_remote::cloud::match_self_hosted_relay_id_by_addr(
+                &relays,
+                active_sh.as_ref(),
+                &existing_active_addr,
+            )
+        })
+        .flatten();
     let sh_for_punch = resolve_preferred_self_hosted_relay(&state, active_sh_id.as_deref())
         .or(active_sh);
     if sh_for_punch.as_ref().is_some_and(|sh| {
@@ -5098,10 +5159,10 @@ async fn try_silent_upgrade_connection_inner(
         let r = direct_client.live_rtt_ms();
         (r > 0).then_some(r)
     };
-    let prev_is_relay = !matches!(existing.transport_kind, TransportPathKind::DirectP2p);
+    let prev_is_relay = !matches!(existing_active_kind, TransportPathKind::DirectP2p);
     if prev_is_relay
         && !kuku_remote::cloud::should_accept_silent_p2p_upgrade(
-            existing.transport_kind,
+            existing_active_kind,
             relay_rtt,
             direct_rtt,
         )
@@ -5113,7 +5174,7 @@ async fn try_silent_upgrade_connection_inner(
             .await;
     }
     if !kuku_remote::cloud::should_accept_silent_p2p_upgrade(
-        existing.transport_kind,
+        existing_active_kind,
         relay_rtt,
         direct_rtt,
     ) {
@@ -5122,7 +5183,7 @@ async fn try_silent_upgrade_connection_inner(
             "net.p2p",
             &format!(
                 "silent_upgrade rejected due to degraded P2P RTT target={clean_hid} prev_kind={:?} relay_rtt={:?}ms direct_rtt={:?}ms",
-                existing.transport_kind, relay_rtt, direct_rtt
+                existing_active_kind, relay_rtt, direct_rtt
             ),
         );
         direct_client.disconnect();
@@ -5161,12 +5222,16 @@ async fn try_silent_upgrade_connection_inner(
 
     let view = build_connected_host_view(
         &direct_client,
-        direct_client.addr.clone(),
+        direct_client.active_addr(),
         direct_client.is_connected(),
         TransportPathKind::DirectP2p,
         direct_client.cached_policy(),
     );
 
+    if existing.has_disruptive_live_workloads() {
+        direct_client.disconnect();
+        return Ok(None);
+    }
     let host_conn_lock = state.connect_lock_for(clean_hid);
     let Ok(_host_guard) = host_conn_lock.try_lock() else {
         direct_client.disconnect();
@@ -5186,14 +5251,14 @@ async fn try_silent_upgrade_connection_inner(
         spawn_client_control_event_forwarder(&app, &direct_client);
         state.record_authorized_session_lease(
             &direct_client,
-            Some(direct_client.addr.clone()),
+            Some(direct_client.active_addr()),
             Some(probe_node),
             None,
             None,
         );
         state.clear_silent_upgrade_backoff(clean_hid);
         clear_direct_p2p_media_blackholed(clean_hid);
-        let prev_kind = existing.transport_kind;
+        let prev_kind = existing.active_transport_kind();
         existing.disconnect();
         spawn_port_mapping_reconcile_and_disconnect_watch(&app, &direct_client);
         emit_hosts_transport_updated(&app, &direct_client, Some(prev_kind));
@@ -5372,9 +5437,9 @@ async fn handoff_reconnect_host_inner(
     {
         return Ok(build_connected_host_view(
             existing,
-            existing.addr.clone(),
+            existing.active_addr(),
             true,
-            existing.transport_kind,
+            existing.active_transport_kind(),
             existing.cached_policy(),
         ));
     }
@@ -5453,7 +5518,7 @@ async fn handoff_reconnect_host_inner(
         }
     }
     if let Some(ref prev) = prev_for_clone {
-        push_direct_ep(&prev.addr);
+        push_direct_ep(&prev.active_addr());
     }
     if let Some(ref lease) = lease_opt {
         if let Some(ref addr) = lease.direct_addr {
@@ -5720,10 +5785,11 @@ async fn handoff_reconnect_host_inner(
         client.clone_stream_state_from(prev).await;
     }
 
-    let direct_addr_opt = (!client.addr.starts_with("relay://")
-        && !client.addr.starts_with("ws://")
-        && !client.addr.starts_with("wss://"))
-    .then(|| client.addr.clone());
+    let active_client_addr = client.active_addr();
+    let direct_addr_opt = (!active_client_addr.starts_with("relay://")
+        && !active_client_addr.starts_with("ws://")
+        && !active_client_addr.starts_with("wss://"))
+    .then_some(active_client_addr.clone());
     state.record_authorized_session_lease(
         &client,
         direct_addr_opt,
@@ -5739,9 +5805,9 @@ async fn handoff_reconnect_host_inner(
 
     Ok(build_connected_host_view(
         &client,
-        client.addr.clone(),
+        active_client_addr,
         client.is_connected(),
-        client.transport_kind,
+        client.active_transport_kind(),
         client.cached_policy(),
     ))
 }
@@ -6216,7 +6282,7 @@ fn unlock_identity(client: &KrpRemoteClient, host_id: &str) -> Option<String> {
         &client.host_id,
         host_id,
         client.e2ee_active,
-        client.effective_encryption_mode,
+        client.active_effective_encryption_mode(),
         kuku_remote::get_global_pinned_host_key(host_id),
         |key| client.verify_pinned_host_identity(key),
     )
@@ -6684,7 +6750,7 @@ pub fn poll_remote_live_meta(
     } else {
         "connected"
     };
-    let direct_network = client.direct_network();
+    let direct_network = client.active_direct_network();
     Ok(RemoteSessionLiveMeta {
         cursor_css: cur.shape.as_css_cursor().to_owned(),
         cursor_visible: cur.visible,
@@ -6692,11 +6758,11 @@ pub fn poll_remote_live_meta(
         clipboard_text: clip.map(|(_, t)| t),
         live_rtt_ms: client.live_rtt_ms(),
         udp_active: client.is_udp_active(),
-        transport_kind: client.transport_kind,
-        addr: client.addr.clone(),
+        transport_kind: client.active_transport_kind(),
+        addr: client.active_addr(),
         is_lan: direct_network.is_some_and(kuku_remote::DirectNetwork::is_lan),
         direct_network,
-        effective_encryption_mode: client.effective_encryption_mode,
+        effective_encryption_mode: client.active_effective_encryption_mode(),
         local_nic_hash: compute_local_nic_hash_cached(),
         capture_ms: telem.capture_ms,
         encode_ms: telem.encode_ms,
@@ -8808,9 +8874,9 @@ async fn ensure_remote_app_ready_inner(
 
     Ok(build_connected_host_view(
         &client,
-        client.addr.clone(),
+        client.active_addr(),
         client.is_connected(),
-        client.transport_kind,
+        client.active_transport_kind(),
         client.cached_policy(),
     ))
 }
@@ -11549,8 +11615,18 @@ pub fn open_mobile_permission_wizard(
 
 #[tauri::command]
 pub fn set_mobile_system_bar_theme(light: bool, app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = app;
+        unsafe extern "C" {
+            fn kuku_ios_set_status_bar_theme(light_ui: bool);
+        }
+        unsafe { kuku_ios_set_status_bar_theme(light) };
+        Ok(())
+    }
     #[cfg(target_os = "android")]
     {
+        #[cfg(any(feature = "role-controller", feature = "role-agent"))]
         use tauri::Manager;
         #[cfg(feature = "role-agent")]
         if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
@@ -11568,9 +11644,14 @@ pub fn set_mobile_system_bar_theme(light: bool, app: AppHandle) -> Result<(), St
             );
             return Ok(());
         }
+        let _ = (light, app);
+        Ok(())
     }
-    let _ = (light, app);
-    Ok(())
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (light, app);
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -14089,8 +14170,8 @@ fn spawn_live_direct_cipher_renegotiation(app: &AppHandle) {
         .map(|map| {
             map.iter()
                 .filter(|(_, cli)| {
-                    !cli.via_relay
-                        && cli.transport_kind == TransportPathKind::DirectP2p
+                    !cli.active_via_relay()
+                        && cli.active_transport_kind() == TransportPathKind::DirectP2p
                         && cli.is_connected()
                 })
                 .map(|(hid, _)| hid.clone())
@@ -14142,18 +14223,19 @@ fn spawn_live_direct_cipher_renegotiation(app: &AppHandle) {
             else {
                 continue;
             };
-            if existing.via_relay
-                || existing.transport_kind != TransportPathKind::DirectP2p
+            let existing_active_addr = existing.active_addr();
+            if existing.active_via_relay()
+                || existing.active_transport_kind() != TransportPathKind::DirectP2p
                 || !existing.is_connected()
                 || existing.is_via_proxy()
-                || existing.addr.starts_with("udp://")
+                || existing_active_addr.starts_with("udp://")
                 || st_now.active_kicked_host_reason(&hid).is_some()
                 || existing.has_disruptive_live_workloads()
             {
                 continue;
             }
             let is_lan = existing
-                .direct_network()
+                .active_direct_network()
                 .is_some_and(kuku_remote::DirectNetwork::is_lan)
                 || existing.is_local_lan_session();
             let desired = kuku_proto::DirectCipherMode::resolve_effective(
@@ -14163,7 +14245,7 @@ fn spawn_live_direct_cipher_renegotiation(app: &AppHandle) {
                 p2p_cfg.allow_wan_p2p_unencrypted,
                 kuku_proto::DirectCipherMode::None,
             );
-            if desired == existing.effective_encryption_mode {
+            if desired == existing.active_effective_encryption_mode() {
                 continue;
             }
             let lease_opt = st_now.lookup_authorized_session_lease(&hid);
@@ -14194,7 +14276,7 @@ fn spawn_live_direct_cipher_renegotiation(app: &AppHandle) {
             let connect_res = kuku_remote::with_auto_reconnect_connect(
                 true,
                 KrpRemoteClient::connect_probe_with_handoff(
-                    &existing.addr,
+                    &existing_active_addr,
                     Some(&hid),
                     &self_device_id,
                     &local_client_name,
@@ -14223,7 +14305,9 @@ fn spawn_live_direct_cipher_renegotiation(app: &AppHandle) {
                 new_direct.disconnect();
                 continue;
             }
-            if new_direct.effective_encryption_mode == existing.effective_encryption_mode {
+            if new_direct.active_effective_encryption_mode()
+                == existing.active_effective_encryption_mode()
+            {
                 // Host minimum security floor clamped to the same tier; keep existing socket.
                 if let Some(ref mut p) = pin_opt {
                     kuku_remote::zeroize_string(p);
@@ -14257,10 +14341,11 @@ fn spawn_live_direct_cipher_renegotiation(app: &AppHandle) {
             if swapped {
                 st_now.clear_handoff_grace(&hid);
                 st_now.clear_silent_upgrade_backoff(&hid);
-                let direct_addr_opt = (!new_direct.addr.starts_with("relay://")
-                    && !new_direct.addr.starts_with("ws://")
-                    && !new_direct.addr.starts_with("wss://"))
-                .then(|| new_direct.addr.clone());
+                let new_direct_addr = new_direct.active_addr();
+                let direct_addr_opt = (!new_direct_addr.starts_with("relay://")
+                    && !new_direct_addr.starts_with("ws://")
+                    && !new_direct_addr.starts_with("wss://"))
+                .then_some(new_direct_addr);
                 st_now.record_authorized_session_lease(
                     &new_direct,
                     direct_addr_opt,
