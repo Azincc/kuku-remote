@@ -18,13 +18,43 @@ use kuku_remote_backend::linux_service::{
     format_linux_systemd_unit, parse_display_manager_from_target, sanitize_linux_exe_path_for_unit,
 };
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+struct RepoRoot {
+    remote_dir: PathBuf,
+    mono_root: Option<PathBuf>,
+}
+
+impl RepoRoot {
+    fn join(&self, rel: &str) -> PathBuf {
+        if let Some(mono) = &self.mono_root {
+            let candidate = mono.join(rel);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        if rel == "kuku-remote" {
+            return self.remote_dir.clone();
+        }
+        let stripped = rel.strip_prefix("kuku-remote/").unwrap_or(rel);
+        self.remote_dir.join(stripped)
+    }
+}
+
+fn repo_root() -> RepoRoot {
+    let remote_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
+        .expect("kuku-remote root")
+        .to_path_buf();
+    let mono_root = remote_dir.parent().and_then(|p| {
+        if p.join("kuku-remote/backend/Cargo.toml").is_file() && p.join("shared").is_dir() {
+            Some(p.to_path_buf())
+        } else {
+            None
+        }
+    });
+    RepoRoot {
+        remote_dir,
+        mono_root,
+    }
 }
 
 #[test]

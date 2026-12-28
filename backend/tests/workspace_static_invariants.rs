@@ -18,14 +18,51 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn repo_root() -> PathBuf {
-    // CARGO_MANIFEST_DIR = <repo>/kuku-remote/backend
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+struct RepoRoot {
+    remote_dir: PathBuf,
+    mono_root: Option<PathBuf>,
+}
+
+impl RepoRoot {
+    fn base_dir(&self) -> &Path {
+        self.mono_root.as_deref().unwrap_or(&self.remote_dir)
+    }
+
+    fn is_monorepo(&self) -> bool {
+        self.mono_root.is_some()
+    }
+
+    fn join(&self, rel: &str) -> PathBuf {
+        if let Some(mono) = &self.mono_root {
+            let candidate = mono.join(rel);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        if rel == "kuku-remote" {
+            return self.remote_dir.clone();
+        }
+        let stripped = rel.strip_prefix("kuku-remote/").unwrap_or(rel);
+        self.remote_dir.join(stripped)
+    }
+}
+
+fn repo_root() -> RepoRoot {
+    let remote_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("kuku-remote dir")
-        .parent()
-        .expect("workspace root")
-        .to_path_buf()
+        .to_path_buf();
+    let mono_root = remote_dir.parent().and_then(|p| {
+        if p.join("kuku-remote/backend/Cargo.toml").is_file() && p.join("shared").is_dir() {
+            Some(p.to_path_buf())
+        } else {
+            None
+        }
+    });
+    RepoRoot {
+        remote_dir,
+        mono_root,
+    }
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -75,7 +112,7 @@ fn bug_cr_08_and_d13_03_all_reqwest_clients_use_preconfigured_rustls() {
             if code.contains("reqwest::Client::new()") || code.contains("reqwest::get(") {
                 violations.push(format!(
                     "{}:{} forbids bare reqwest::Client::new()/reqwest::get()",
-                    path.strip_prefix(&root).unwrap_or(path).display(),
+                    path.strip_prefix(root.base_dir()).unwrap_or(path).display(),
                     idx + 1
                 ));
             }
@@ -88,7 +125,7 @@ fn bug_cr_08_and_d13_03_all_reqwest_clients_use_preconfigured_rustls() {
                 if !has_preconfigured_tls {
                     violations.push(format!(
                         "{}:{} constructs reqwest::Client::builder() without tls_backend_preconfigured(...)",
-                        path.strip_prefix(&root).unwrap_or(path).display(),
+                        path.strip_prefix(root.base_dir()).unwrap_or(path).display(),
                         idx + 1
                     ));
                 }
@@ -207,7 +244,7 @@ fn bug_cr_16_drop_impls_never_panic_on_poisoned_locks() {
                 let line_no = content[..abs].lines().count() + 1;
                 violations.push(format!(
                     "{}:{} Drop impl calls .lock()/.read()/.write().unwrap() (cannot unwind safely)",
-                    path.strip_prefix(&root).unwrap_or(path).display(),
+                    path.strip_prefix(root.base_dir()).unwrap_or(path).display(),
                     line_no
                 ));
             }
@@ -357,25 +394,31 @@ fn bug_d05_01_windows_webview2_disables_dcomp_presenter_and_mpo_overlays() {
 #[test]
 fn bug_d07_02_and_d01_06_release_gates_require_official_seed_and_portable_relay_glibc() {
     let root = repo_root();
-    let hybrid_script =
-        fs::read_to_string(root.join("scripts/release-hybrid-94.sh")).expect("read hybrid script");
-    assert!(
-        hybrid_script.contains("KUKU_RELEASE_TAG_SEED")
-            && hybrid_script.contains("KUKU_OFFICIAL_RELEASE"),
-        "BUG-D07-02 regression: scripts/release-hybrid-94.sh must enforce KUKU_RELEASE_TAG_SEED + KUKU_OFFICIAL_RELEASE"
-    );
+    if root.is_monorepo() {
+        let hybrid_script = fs::read_to_string(root.join("scripts/release-hybrid-94.sh"))
+            .expect("read hybrid script");
+        assert!(
+            hybrid_script.contains("KUKU_RELEASE_TAG_SEED")
+                && hybrid_script.contains("KUKU_OFFICIAL_RELEASE"),
+            "BUG-D07-02 regression: scripts/release-hybrid-94.sh must enforce KUKU_RELEASE_TAG_SEED + KUKU_OFFICIAL_RELEASE"
+        );
 
-    let oss_script = fs::read_to_string(root.join("scripts/release-oss-gh-pipeline.sh"))
-        .expect("read oss release script");
-    assert!(
-        oss_script.contains("KUKU_RELEASE_TAG_SEED"),
-        "BUG-D07-02 regression: scripts/release-oss-gh-pipeline.sh must check KUKU_RELEASE_TAG_SEED"
-    );
+        let oss_script = fs::read_to_string(root.join("scripts/release-oss-gh-pipeline.sh"))
+            .expect("read oss release script");
+        assert!(
+            oss_script.contains("KUKU_RELEASE_TAG_SEED"),
+            "BUG-D07-02 regression: scripts/release-oss-gh-pipeline.sh must check KUKU_RELEASE_TAG_SEED"
+        );
+    }
 
     let workflow = fs::read_to_string(root.join(".github/workflows/release.yml"))
         .expect("read release workflow");
     assert!(
+        workflow.contains("KUKU_RELEASE_TAG_SEED") && workflow.contains("KUKU_OFFICIAL_RELEASE"),
+        "BUG-D07-02 regression: .github/workflows/release.yml must enforce KUKU_RELEASE_TAG_SEED + KUKU_OFFICIAL_RELEASE"
+    );
+    assert!(
         workflow.contains("musl"),
-        "BUG-D01-06 regression: .github/workflows/release.yml must build portable Linux kuku-relay binaries with musl (no GLIBC 2.39 requirement)"
+        "BUG-D01-06 regression: .github/workflows/release.yml must build portable Linux binaries with musl (no GLIBC 2.39 requirement)"
     );
 }
