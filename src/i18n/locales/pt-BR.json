@@ -597,7 +597,9 @@
     "fbRemoteHostDisabledErr": "A exportação de logs está desativada neste host remoto. Ative-a na Central de Segurança do host.",
     "fbRemoteHostUnsupportedErr": "Esta versão do host remoto ainda não suporta exportação remota de logs de diagnóstico.",
     "fbRemoteHostFetchFailedErr": "Falha ao buscar os logs do host remoto: {err}",
-    "fbDuplicateAlreadySubmittedToast": "Seu feedback já foi enviado; abrindo seu histórico."
+    "fbDuplicateAlreadySubmittedToast": "Seu feedback já foi enviado; abrindo seu histórico.",
+    "ssoBrowserLoginBtn": "Entrar pelo navegador do sistema",
+    "turnstileFallbackBrowserLoginBtn": "Usar navegador do sistema"
   },
   "hosts": {
     "sectionTitle": "Malha de dispositivos",
@@ -1355,7 +1357,12 @@
     "winKeyHookBlockedDismiss": "Dispensar aviso",
     "resOrientationLandscape": "Paisagem",
     "resOrientationPortrait": "Retrato",
-    "hostOtaCompletedToast": "Host atualizado para v{version}"
+    "hostOtaCompletedToast": "Host atualizado para v{version}",
+    "proViewOnlyShort": "Somente ver",
+    "proControllingShort": "Controlando",
+    "proViewOnlySwitchToControlTitle": "Atualmente no modo Somente visualização. Clique para alternar para o modo Controle.",
+    "proControllingSwitchToViewOnlyTitle": "Atualmente no modo Controle. Clique para alternar para o modo Somente visualização.",
+    "errVirtualDisplayWin10AdapterInitFailed": "Falha ao inicializar o adaptador de tela virtual no Windows 10: o driver compatível foi tentado automaticamente, mas o Windows não expôs uma saída utilizável. Verifique o Windows Update, atualize o driver de vídeo ou reinicie e tente novamente."
   },
   "drawer": {
     "targetDeviceLabel": "Dispositivo / VM alvo",
@@ -3327,7 +3334,9 @@
     "postEncCodeHint": "Defina uma frase-senha antes de copiar; outros dispositivos precisarão dela para descriptografar.",
     "copyEncryptedEnc1Btn": "Copiar código criptografado (kuku-relay://enc1/...)",
     "addAnotherBtn": "Adicionar outro",
-    "doneBtn": "Concluir"
+    "doneBtn": "Concluir",
+    "reverseProxyTlsToggle": "Atrás de proxy reverso TLS 443 Nginx / Traefik / Caddy (domínio wss://)",
+    "reverseProxyHint": "Encaminhe HTTPS 443 no proxy reverso para 127.0.0.1:{port} com cabeçalhos WebSocket (Upgrade / Connection); não é preciso expor a porta interna sem TLS."
   },
   "relaySync": {
     "importCodeBtn": "Importar código",

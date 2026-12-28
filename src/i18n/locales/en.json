@@ -596,7 +596,9 @@
     "fbRemoteHostDisabledErr": "Diagnostic log export is disabled on this remote host. Enable it in the host Security Center and retry.",
     "fbRemoteHostUnsupportedErr": "This remote host version does not support remote diagnostic log export yet. Please upgrade the host.",
     "fbRemoteHostFetchFailedErr": "Failed to fetch remote host diagnostic logs: {err}",
-    "fbDuplicateAlreadySubmittedToast": "Your feedback was already submitted; opening your feedback history."
+    "fbDuplicateAlreadySubmittedToast": "Your feedback was already submitted; opening your feedback history.",
+    "ssoBrowserLoginBtn": "Sign in with System Browser",
+    "turnstileFallbackBrowserLoginBtn": "Use System Browser Login"
   },
   "hosts": {
     "sectionTitle": "Device Mesh",
@@ -1354,7 +1356,12 @@
     "winKeyHookBlockedDismiss": "Dismiss notice",
     "resOrientationLandscape": "Landscape",
     "resOrientationPortrait": "Portrait",
-    "hostOtaCompletedToast": "Host updated to v{version}"
+    "hostOtaCompletedToast": "Host updated to v{version}",
+    "proViewOnlyShort": "View-Only",
+    "proControllingShort": "Controlling",
+    "proViewOnlySwitchToControlTitle": "Currently in View-Only mode. Click to switch to Control mode.",
+    "proControllingSwitchToViewOnlyTitle": "Currently in Control mode. Click to switch to View-Only mode.",
+    "errVirtualDisplayWin10AdapterInitFailed": "Windows 10 virtual display adapter failed to initialize: KuKu tried the compatible driver automatically, but Windows did not expose a usable virtual output. Check Windows Update, update your GPU driver, or reboot and retry."
   },
   "drawer": {
     "targetDeviceLabel": "Target Device / VM",
@@ -3326,7 +3333,9 @@
     "postEncCodeHint": "Set a passphrase before copying; other devices must enter the same passphrase to decrypt the endpoint and access key.",
     "copyEncryptedEnc1Btn": "Copy Encrypted Code (kuku-relay://enc1/...)",
     "addAnotherBtn": "Add Another",
-    "doneBtn": "Done"
+    "doneBtn": "Done",
+    "reverseProxyTlsToggle": "Behind Nginx / Traefik / Caddy 443 TLS reverse proxy (wss:// domain)",
+    "reverseProxyHint": "Forward HTTPS 443 on your reverse proxy to 127.0.0.1:{port} with WebSocket headers (Upgrade / Connection); no need to expose the internal plaintext port publicly."
   },
   "relaySync": {
     "importCodeBtn": "Import Code",

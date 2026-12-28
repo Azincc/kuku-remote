@@ -548,6 +548,199 @@ fn apply_windows_service_install_elevated_opt(user_data_dir: Option<&Path>) -> R
     Ok(())
 }
 
+#[cfg(any(target_os = "windows", test))]
+const UAC_PIPE_HEAL_COOLDOWN_MS: u64 = 120_000;
+#[cfg(any(target_os = "windows", test))]
+const UAC_PIPE_HEAL_MAX_ATTEMPTS: u32 = 2;
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UacPipeHealDecision {
+    Ready,
+    SkipNotElevatedOrNoSession,
+    SkipCooldownOrExhausted,
+    HealRequired,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn decide_uac_pipe_self_heal(
+    is_elevated: bool,
+    has_session_id: bool,
+    pipe_avail: bool,
+    tcp_avail: bool,
+    now_ms: u64,
+    last_heal_ms: u64,
+    heal_attempts: u32,
+) -> UacPipeHealDecision {
+    if pipe_avail || tcp_avail {
+        return UacPipeHealDecision::Ready;
+    }
+    if !is_elevated || !has_session_id {
+        return UacPipeHealDecision::SkipNotElevatedOrNoSession;
+    }
+    if heal_attempts >= UAC_PIPE_HEAL_MAX_ATTEMPTS {
+        return UacPipeHealDecision::SkipCooldownOrExhausted;
+    }
+    if last_heal_ms > 0 && now_ms.saturating_sub(last_heal_ms) < UAC_PIPE_HEAL_COOLDOWN_MS {
+        return UacPipeHealDecision::SkipCooldownOrExhausted;
+    }
+    UacPipeHealDecision::HealRequired
+}
+
+#[cfg(target_os = "windows")]
+static UAC_PIPE_HEAL_IN_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static LAST_UAC_PIPE_HEAL_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "windows")]
+static UAC_PIPE_HEAL_ATTEMPTS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(target_os = "windows")]
+fn is_uac_pipe_or_tcp_endpoint_ready(sid: Option<u32>) -> (bool, bool) {
+    let pipe_avail = sid.is_some_and(|s| {
+        is_uac_worker_pipe_available_fast(s) || is_uac_control_pipe_available_fast(s)
+    });
+    let tcp_avail = load_uac_bridge_endpoint().is_some();
+    (pipe_avail, tcp_avail)
+}
+
+#[cfg(target_os = "windows")]
+fn schedule_uac_service_pipe_self_heal_async(user_data_dir: Option<PathBuf>) {
+    use std::sync::atomic::Ordering;
+
+    if kuku_remote::portable::is_portable_mode()
+        || !crate::desktop_host::is_process_elevated()
+        || std::env::args().any(|a| {
+            a == "--windows-service"
+                || a == "--uac-helper"
+                || a == "--uac-desktop-worker"
+                || a == "--loginwindow-agent"
+        })
+    {
+        return;
+    }
+    let sid = current_process_session_id_win32();
+    let (pipe_avail, tcp_avail) = is_uac_pipe_or_tcp_endpoint_ready(sid);
+    let now_ms = uac_monotonic_ms().max(1);
+    let last_ms = LAST_UAC_PIPE_HEAL_MS.load(Ordering::Relaxed);
+    let attempts = UAC_PIPE_HEAL_ATTEMPTS.load(Ordering::Relaxed);
+    if decide_uac_pipe_self_heal(
+        true,
+        sid.is_some(),
+        pipe_avail,
+        tcp_avail,
+        now_ms,
+        last_ms,
+        attempts,
+    ) != UacPipeHealDecision::HealRequired
+    {
+        return;
+    }
+    if UAC_PIPE_HEAL_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let spawn_res = std::thread::Builder::new()
+        .name("kuku-uac-heal".into())
+        .spawn(move || {
+            struct HealGuard;
+            impl Drop for HealGuard {
+                fn drop(&mut self) {
+                    UAC_PIPE_HEAL_IN_PROGRESS.store(false, Ordering::Release);
+                }
+            }
+            let _guard = HealGuard;
+
+            // Brief grace window (6 × 250ms = 1.5s) in case the service/helper is still finishing
+            // cold startup or OTA restart before taking corrective action.
+            for _ in 0..6 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let cur_sid = current_process_session_id_win32();
+                let (p, t) = is_uac_pipe_or_tcp_endpoint_ready(cur_sid);
+                if p || t {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "host.uac",
+                        &format!(
+                            "UAC bridge became ready during boot grace probe: sid={cur_sid:?} uac_pipe_avail={p} uac_tcp_endpoint={t}"
+                        ),
+                    );
+                    return;
+                }
+            }
+
+            if !crate::desktop_host::is_process_elevated() {
+                return;
+            }
+            let cur_sid = current_process_session_id_win32();
+            let now_ms = uac_monotonic_ms().max(1);
+            let prev_ms = LAST_UAC_PIPE_HEAL_MS.load(Ordering::Relaxed);
+            let cur_attempts = UAC_PIPE_HEAL_ATTEMPTS.load(Ordering::Relaxed);
+            if decide_uac_pipe_self_heal(
+                true,
+                cur_sid.is_some(),
+                false,
+                false,
+                now_ms,
+                prev_ms,
+                cur_attempts,
+            ) != UacPipeHealDecision::HealRequired
+            {
+                return;
+            }
+            LAST_UAC_PIPE_HEAL_MS.store(now_ms, Ordering::Release);
+            let attempt = UAC_PIPE_HEAL_ATTEMPTS
+                .fetch_add(1, Ordering::AcqRel)
+                .saturating_add(1);
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "host.uac",
+                &format!(
+                    "UAC service running without live pipe/tcp endpoint after 1.5s probe (sid={cur_sid:?}); syncing executable & restarting {WINDOWS_SERVICE_NAME} (attempt={attempt}/{UAC_PIPE_HEAL_MAX_ATTEMPTS})"
+                ),
+            );
+            match apply_windows_service_install_elevated_opt(user_data_dir.as_deref()) {
+                Ok(()) => {
+                    notify_uac_helper_active_session_if_needed(true);
+                    let mut post_pipe = false;
+                    let mut post_tcp = false;
+                    for _ in 0..6 {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        let (p, t) =
+                            is_uac_pipe_or_tcp_endpoint_ready(current_process_session_id_win32());
+                        post_pipe = p;
+                        post_tcp = t;
+                        if p || t {
+                            break;
+                        }
+                    }
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "host.uac",
+                        &format!(
+                            "UAC service pipe self-heal completed: attempt={attempt} uac_pipe_avail={post_pipe} uac_tcp_endpoint={post_tcp}"
+                        ),
+                    );
+                }
+                Err(e) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "host.uac",
+                        &format!("UAC service pipe self-heal failed (attempt={attempt}): {e}"),
+                    );
+                }
+            }
+        });
+    if spawn_res.is_err() {
+        UAC_PIPE_HEAL_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn ensure_windows_uac_service_installed_and_running(user_data_dir: Option<&Path>) {
     if kuku_remote::portable::is_portable_mode() {
@@ -606,14 +799,11 @@ pub fn ensure_windows_uac_service_installed_and_running(user_data_dir: Option<&P
         }
         let running = st.service_running || start_and_wait_windows_service_running(3_500);
         if running {
+            let sid = current_process_session_id_win32();
+            let (pipe_avail, tcp_avail) = is_uac_pipe_or_tcp_endpoint_ready(sid);
             static LOGGED_BOOT_UAC_OK: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if !LOGGED_BOOT_UAC_OK.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                let sid = current_process_session_id_win32();
-                let pipe_avail = sid.is_some_and(|s| {
-                    is_uac_worker_pipe_available_fast(s) || is_uac_control_pipe_available_fast(s)
-                });
-                let tcp_avail = load_uac_bridge_endpoint().is_some();
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Info,
                     "host.uac",
@@ -621,6 +811,9 @@ pub fn ensure_windows_uac_service_installed_and_running(user_data_dir: Option<&P
                         "UAC service ready at boot: is_elevated=true service_installed=true service_running=true sid={sid:?} uac_pipe_avail={pipe_avail} uac_tcp_endpoint={tcp_avail}"
                     ),
                 );
+            }
+            if !pipe_avail && !tcp_avail && sid.is_some() {
+                schedule_uac_service_pipe_self_heal_async(user_data_dir.map(Path::to_path_buf));
             }
             return;
         }
@@ -6466,5 +6659,76 @@ mod tests {
         assert!(dst.join("host_security.json").is_file());
         assert!(!dst.join("plugins").exists());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn uac_pipe_self_heal_decision_enforces_elevation_cooldown_and_attempt_cap() {
+        // Ready whenever either named pipe or loopback TCP endpoint is live.
+        assert_eq!(
+            decide_uac_pipe_self_heal(true, true, true, false, 10_000, 0, 0),
+            UacPipeHealDecision::Ready
+        );
+        assert_eq!(
+            decide_uac_pipe_self_heal(true, true, false, true, 10_000, 0, 0),
+            UacPipeHealDecision::Ready
+        );
+
+        // Non-elevated or missing session must never attempt service restart.
+        assert_eq!(
+            decide_uac_pipe_self_heal(false, true, false, false, 10_000, 0, 0),
+            UacPipeHealDecision::SkipNotElevatedOrNoSession
+        );
+        assert_eq!(
+            decide_uac_pipe_self_heal(true, false, false, false, 10_000, 0, 0),
+            UacPipeHealDecision::SkipNotElevatedOrNoSession
+        );
+
+        // First heal allowed when elevated and both pipe & TCP endpoint are absent.
+        assert_eq!(
+            decide_uac_pipe_self_heal(true, true, false, false, 10_000, 0, 0),
+            UacPipeHealDecision::HealRequired
+        );
+
+        // Debounce cooldown blocks rapid retries within 120s.
+        assert_eq!(
+            decide_uac_pipe_self_heal(
+                true,
+                true,
+                false,
+                false,
+                10_000 + UAC_PIPE_HEAL_COOLDOWN_MS - 1,
+                10_000,
+                1
+            ),
+            UacPipeHealDecision::SkipCooldownOrExhausted
+        );
+
+        // After cooldown expires, second attempt is allowed.
+        assert_eq!(
+            decide_uac_pipe_self_heal(
+                true,
+                true,
+                false,
+                false,
+                10_000 + UAC_PIPE_HEAL_COOLDOWN_MS,
+                10_000,
+                1
+            ),
+            UacPipeHealDecision::HealRequired
+        );
+
+        // Hard cap prevents infinite restart loops even after cooldown.
+        assert_eq!(
+            decide_uac_pipe_self_heal(
+                true,
+                true,
+                false,
+                false,
+                10_000 + UAC_PIPE_HEAL_COOLDOWN_MS * 10,
+                10_000,
+                UAC_PIPE_HEAL_MAX_ATTEMPTS
+            ),
+            UacPipeHealDecision::SkipCooldownOrExhausted
+        );
     }
 }

@@ -597,7 +597,9 @@
     "fbRemoteHostDisabledErr": "Der Diagnoseprotokoll-Export ist auf diesem Remote-Host deaktiviert. Aktivieren Sie ihn im Sicherheitszentrum des Hosts.",
     "fbRemoteHostUnsupportedErr": "Diese Version des Remote-Hosts unterstützt den Export von Diagnoseprotokollen noch nicht.",
     "fbRemoteHostFetchFailedErr": "Fehler beim Abrufen der Diagnoseprotokolle vom Remote-Host: {err}",
-    "fbDuplicateAlreadySubmittedToast": "Ihr Feedback wurde bereits gesendet. Verlauf wird geöffnet."
+    "fbDuplicateAlreadySubmittedToast": "Ihr Feedback wurde bereits gesendet. Verlauf wird geöffnet.",
+    "ssoBrowserLoginBtn": "Im Systembrowser anmelden",
+    "turnstileFallbackBrowserLoginBtn": "Stattdessen im Systembrowser anmelden"
   },
   "hosts": {
     "sectionTitle": "Geräte-Mesh",
@@ -1355,7 +1357,12 @@
     "winKeyHookBlockedDismiss": "Hinweis schließen",
     "resOrientationLandscape": "Querformat",
     "resOrientationPortrait": "Hochformat",
-    "hostOtaCompletedToast": "Host auf v{version} aktualisiert"
+    "hostOtaCompletedToast": "Host auf v{version} aktualisiert",
+    "proViewOnlyShort": "Nur Ansicht",
+    "proControllingShort": "Steuerung",
+    "proViewOnlySwitchToControlTitle": "Aktuell im Nur-Ansicht-Modus. Klicken, um in den Steuerungsmodus zu wechseln.",
+    "proControllingSwitchToViewOnlyTitle": "Aktuell im Steuerungsmodus. Klicken, um in den Nur-Ansicht-Modus zu wechseln.",
+    "errVirtualDisplayWin10AdapterInitFailed": "Initialisierung des virtuellen Windows-10-Displays fehlgeschlagen: Der kompatible Treiber wurde automatisch versucht, aber Windows hat keinen nutzbaren Ausgang bereitgestellt. Prüfen Sie Windows Update, aktualisieren Sie den Grafiktreiber oder starten Sie neu."
   },
   "drawer": {
     "targetDeviceLabel": "Zielgerät / VM",
@@ -3327,7 +3334,9 @@
     "postEncCodeHint": "Passphrase vergeben; andere Geräte benötigen sie zum Entschlüsseln.",
     "copyEncryptedEnc1Btn": "Verschl. Code kop. (enc1/...)",
     "addAnotherBtn": "Weiteres hinzu",
-    "doneBtn": "Fertig"
+    "doneBtn": "Fertig",
+    "reverseProxyTlsToggle": "Hinter Nginx / Traefik / Caddy 443 TLS-Reverse-Proxy (wss://-Domain)",
+    "reverseProxyHint": "Leiten Sie HTTPS 443 im Reverse-Proxy mit WebSocket-Headern (Upgrade / Connection) an 127.0.0.1:{port} weiter; der interne Klartext-Port muss nicht öffentlich freigegeben werden."
   },
   "relaySync": {
     "importCodeBtn": "Import",

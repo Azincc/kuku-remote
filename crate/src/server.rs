@@ -4786,7 +4786,9 @@ const ABUNDANT_RELAX_HOLD: Duration = Duration::from_secs(8);
 
 /// Computes the perceptual bitrate ceiling for `(coded_pixels, fps, codec)`:
 /// - Anchored at `9.2 Mbps` for `2560x1440 @ 60 FPS` H.264 (`abundant_network = false`), scaled
-///   linearly by pixel area, sub-linearly by `fps^0.75`, and linearly by `codec.efficiency_factor_vs_h264()`.
+///   linearly by pixel area, sub-linearly by `fps^0.75` (floored at `30 FPS` so momentary frame
+///   rate dips to `20–28 FPS` never crush spatial desktop text clarity), and linearly by
+///   `codec.efficiency_factor_vs_h264()`.
 /// - On verified abundant networks (`abundant_network = true`), relaxes the ceiling by `2.6x`
 ///   (up to `100 Mbps`) to trade spare bandwidth for ultra-low latency and maximum fidelity.
 #[inline]
@@ -4797,7 +4799,10 @@ pub(crate) fn compute_perceptual_bitrate_cap_bps(
     abundant_network: bool,
 ) -> u32 {
     let area_scale = (coded_pixels.max(307_200) as f64) / (2560.0 * 1440.0);
-    let fps_scale = (f64::from(fps.clamp(5, 144)) / 60.0).powf(0.75);
+    // Floor temporal scaling at 30 FPS: below 30 FPS, desktop scenes are dominated by spatial
+    // text/UI detail and scroll keyframes rather than inter-frame motion, so dipping to 21–28 FPS
+    // must not slash the perceptual cap down to blurry ~1.9 Mbps (`fb_df9c2f06`).
+    let fps_scale = (f64::from(fps.clamp(30, 144)) / 60.0).powf(0.75);
     let codec_factor = codec.efficiency_factor_vs_h264().clamp(0.58, 1.40);
     let anchor_bps = if abundant_network {
         9_200_000.0 * 2.6
@@ -4805,6 +4810,25 @@ pub(crate) fn compute_perceptual_bitrate_cap_bps(
         9_200_000.0
     };
     ((anchor_bps * area_scale * fps_scale * codec_factor).round() as u32).clamp(450_000, 100_000_000)
+}
+
+/// Minimum perceptual bitrate ceiling floor for `>= 1080p`-class displays on verified low-RTT
+/// (`< 45ms`), uncongested `WanP2pDirect` / Overlay (EasyTier / Tailscale / ZeroTier) sessions
+/// (`!data_saver`, `!relay`) so desktop text stays crisp (`~4.3–4.5 Mbps` H.264 / `~3.0–3.15 Mbps`
+/// HEVC at `1920x1020`–`1920x1080`) even when FPS temporarily runs at `20–30 FPS` (`fb_df9c2f06`).
+/// Note: callers still bound the output by BBR `raw_bps`, so tight links are never overshot.
+#[inline]
+pub(crate) fn compute_low_rtt_direct_clarity_floor_bps(
+    coded_pixels: u64,
+    codec: VideoFrameCodec,
+) -> u32 {
+    if coded_pixels < 1_500_000 {
+        return 0;
+    }
+    let area_vs_1080 = (coded_pixels as f64) / (1920.0 * 1080.0);
+    let codec_factor = codec.efficiency_factor_vs_h264().clamp(0.58, 1.40);
+    ((4_500_000.0 * area_vs_1080.powf(0.85) * codec_factor).round() as u32)
+        .clamp(2_200_000, 12_000_000)
 }
 
 /// Scales and caps a target bitrate using `(resolution, fps, codec)` perceptual budgets:
@@ -6834,7 +6858,7 @@ impl SharedStreamHub {
                             {
                                 let coded_px =
                                     u64::from(coded_w.max(640)) * u64::from(coded_h.max(360));
-                                compute_codec_scaled_bitrate_bps(
+                                let scaled = compute_codec_scaled_bitrate_bps(
                                     bps,
                                     codec,
                                     coded_px,
@@ -6842,7 +6866,16 @@ impl SharedStreamHub {
                                     any_data_saver,
                                     all_abundant_network,
                                     prefer_hevc,
-                                )
+                                );
+                                if !any_relay_sub && !any_data_saver && !all_abundant_network {
+                                    // Preserve low-RTT direct P2P / Overlay clarity floor already
+                                    // permitted by `VideoQosController` (never exceeding BBR `bps`).
+                                    let clarity_floor =
+                                        compute_low_rtt_direct_clarity_floor_bps(coded_px, codec);
+                                    scaled.max(bps.min(clarity_floor))
+                                } else {
+                                    scaled
+                                }
                             } else {
                                 bps
                             }
@@ -8666,6 +8699,7 @@ async fn serve_krp_ws_stream(
         .filter(|&k| k > 0);
     let mut qos = VideoQosController::new_for_link(mask_outbound);
     qos.set_link_profile(link_profile);
+    qos.set_overlay_peer(peer_ip.is_some_and(crate::is_overlay_ip));
     qos.set_relay_session_cap_kbps(relay_session_cap_kbps);
     let mut cadence = AdaptiveFrameCadence::new(Instant::now());
     let mut last_user_input_at = Instant::now();
@@ -10100,6 +10134,7 @@ async fn serve_krp_ws_stream(
                 let saved_saver = qos.is_data_saver();
                 qos.reset_for_link(mask_outbound);
                 qos.set_link_profile(link_profile);
+                qos.set_overlay_peer(peer_ip.is_some_and(crate::is_overlay_ip));
                 qos.set_data_saver(Some(saved_saver));
                 qos.set_fps_cap(target_stream_fps);
                 qos.force_keyframe = true;
@@ -21699,6 +21734,7 @@ pub(crate) struct VideoQosController {
     hevc_active: bool,
     active_codec_efficiency: f64,
     link_profile: QosLinkProfile,
+    is_overlay_peer: bool,
     origin_is_lan_direct: bool,
     pseudo_lan_high_rtt_since: Option<Instant>,
     lan_recovery_since: Option<Instant>,
@@ -21885,6 +21921,7 @@ impl VideoQosController {
             hevc_active: false,
             active_codec_efficiency: 1.0,
             link_profile: profile,
+            is_overlay_peer: false,
             origin_is_lan_direct: profile == QosLinkProfile::LanDirect,
             pseudo_lan_high_rtt_since: None,
             lan_recovery_since: None,
@@ -22309,6 +22346,7 @@ impl VideoQosController {
         self.h264_active = false;
         self.hevc_active = false;
         self.link_profile = profile;
+        self.is_overlay_peer = false;
         self.origin_is_lan_direct = profile == QosLinkProfile::LanDirect;
         self.lan_recovery_since = None;
         self.lan_recovery_clean_acks = 0;
@@ -22761,8 +22799,37 @@ impl VideoQosController {
         self.effective_user_bitrate_cap_bps_for_profile(self.link_profile)
     }
 
+    /// Marks whether the direct peer IP belongs to an SD-WAN / virtual-LAN overlay
+    /// (e.g. EasyTier / Tailscale / ZeroTier) so low-RTT uncongested overlay links keep crisp
+    /// text clarity headroom without falsely bypassing congestion control (`fb_df9c2f06`).
+    pub fn set_overlay_peer(&mut self, is_overlay: bool) {
+        self.is_overlay_peer = is_overlay;
+    }
+
+    #[inline]
+    fn is_low_rtt_direct_clarity_eligible(
+        &self,
+        profile: QosLinkProfile,
+        user_cap: Option<u32>,
+    ) -> bool {
+        profile == QosLinkProfile::WanP2pDirect
+            && !self.data_saver
+            && user_cap.is_none()
+            && self.peer_supports_ack
+            && self.srtt_ms > 0.0
+            && self.srtt_ms < 45.0
+            && !self.in_active_congestion
+            && !self.tcp_demoted
+            && !self.tcp_video_active
+            && self.congested_streak == 0
+            && self.mild_overuse_streak == 0
+            && self.last_queue_delay_ms < 12.0
+            && self.last_render_bloat_ms < 25.0
+    }
+
     /// Returns `true` ONLY when the current link is verified abundant, low-RTT, and uncongested
-    /// (`LanDirect <5ms`, proven `PrivateCloudRelay >=35M <12ms`, or proven `WanP2pDirect >=40M <20ms`).
+    /// (`LanDirect <5ms`, proven `PrivateCloudRelay >=35M <12ms`, proven `WanP2pDirect >=40M <20ms`,
+    /// or proven low-RTT Overlay virtual LAN `>=25M <45ms`).
     /// `OfficialRelay`, Data Saver, user caps, unprobed links, and congested/TCP links
     /// always return `false` so compression stays maximized.
     fn is_abundant_network_for_profile(
@@ -22800,9 +22867,11 @@ impl VideoQosController {
                 self.peer_supports_ack
                     && !self.in_slow_start
                     && self.has_saturated_btl_bw
-                    && self.btl_bw_bps >= 40_000_000.0
                     && self.srtt_ms > 0.0
-                    && self.srtt_ms < 20.0
+                    && ((self.btl_bw_bps >= 40_000_000.0 && self.srtt_ms < 20.0)
+                        || (self.is_overlay_peer
+                            && self.btl_bw_bps >= 25_000_000.0
+                            && self.srtt_ms < 45.0))
             }
             QosLinkProfile::OfficialRelay => false,
         }
@@ -25671,6 +25740,8 @@ impl VideoQosController {
                 QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay
             );
         let eff_abundant = abundant_net || unprobed_fast_bootstrap;
+        let low_rtt_direct_clarity =
+            !eff_abundant && self.is_low_rtt_direct_clarity_eligible(eff_profile, user_cap);
         let has_known_source = self.source_width > 0 && self.source_height > 0;
         // S07: When the user explicitly configured `manual_bitrate_bps` (e.g. 20 Mbps over
         // Tailscale/EasyTier P2P), do NOT let the Auto perceptual cap clamp it down to 3.7–9.2 Mbps!
@@ -25687,7 +25758,7 @@ impl VideoQosController {
             );
             let coded_px = u64::from(cw) * u64::from(ch);
             if apply_perceptual_cap {
-                let scaled = compute_codec_scaled_bitrate_bps(
+                let mut scaled = compute_codec_scaled_bitrate_bps(
                     raw_bps,
                     VideoFrameCodec::HevcAnnexB,
                     coded_px,
@@ -25696,6 +25767,13 @@ impl VideoQosController {
                     eff_abundant,
                     false,
                 );
+                if low_rtt_direct_clarity {
+                    let clarity_floor = compute_low_rtt_direct_clarity_floor_bps(
+                        coded_px,
+                        VideoFrameCodec::HevcAnnexB,
+                    );
+                    scaled = scaled.max(raw_bps.min(clarity_floor));
+                }
                 let hevc_floor = if allow_low_floor || !eff_abundant {
                     180_000
                 } else {
@@ -25728,12 +25806,18 @@ impl VideoQosController {
                 active_res_cap,
             );
             let coded_px = u64::from(cw) * u64::from(ch);
-            let eff_cap = compute_perceptual_bitrate_cap_bps(
+            let mut eff_cap = compute_perceptual_bitrate_cap_bps(
                 coded_px,
                 eff_fps,
                 VideoFrameCodec::H264AnnexB,
                 false,
             );
+            if low_rtt_direct_clarity {
+                eff_cap = eff_cap.max(compute_low_rtt_direct_clarity_floor_bps(
+                    coded_px,
+                    VideoFrameCodec::H264AnnexB,
+                ));
+            }
             let cap_floor = if allow_low_floor { 220_000 } else { 450_000 };
             raw_bps
                 .min(eff_cap)
@@ -38421,6 +38505,46 @@ mod tests {
         fast_lan.seed_initial_rtt_ms(3);
         assert!(fast_lan.is_abundant_network());
         assert!(fast_lan.target_h264_bitrate_bps(false, true, false) >= 20_000_000);
+
+        // 6. Low-RTT EasyTier/Tailscale Overlay (`fb_df9c2f06`): `1920x1020` at `21–28 FPS`
+        //    must keep crisp desktop text headroom (`>= 4.0 Mbps` H.264 / `>= 2.9 Mbps` HEVC)
+        //    instead of collapsing to `1.98 Mbps`, while congested or DataSaver links still tighten.
+        assert_eq!(
+            cap(1920, 1020, 21, VideoFrameCodec::H264AnnexB, false),
+            cap(1920, 1020, 30, VideoFrameCodec::H264AnnexB, false),
+            "sub-30fps dips must not slash spatial perceptual cap below 30fps floor"
+        );
+        let mut overlay_1020 = VideoQosController::new_for_link(false);
+        overlay_1020.set_link_profile(QosLinkProfile::WanP2pDirect);
+        overlay_1020.set_overlay_peer(true);
+        overlay_1020.set_h264_mode(true);
+        overlay_1020.set_fps_cap(24);
+        overlay_1020.update_source_resolution(1920, 1020);
+        overlay_1020.peer_supports_ack = true;
+        overlay_1020.seed_initial_rtt_ms(22);
+        overlay_1020.has_live_rate_control = true;
+        overlay_1020.target_bps = 7_500_000.0;
+        let overlay_h264 = overlay_1020.target_h264_bitrate_bps(false, false, false);
+        let overlay_hevc = overlay_1020.target_h264_bitrate_bps(false, false, true);
+        assert!(
+            overlay_h264 >= 4_000_000,
+            "low-RTT overlay 1920x1020@24fps H.264 must stay >= 4.0 Mbps, got {overlay_h264}"
+        );
+        assert!(
+            overlay_hevc >= 2_900_000,
+            "low-RTT overlay 1920x1020@24fps HEVC must stay >= 2.9 Mbps, got {overlay_hevc}"
+        );
+        // Proven >= 25 Mbps < 45ms overlay unlocks abundant mode, while DataSaver disables it.
+        overlay_1020.in_slow_start = false;
+        overlay_1020.has_saturated_btl_bw = true;
+        overlay_1020.btl_bw_bps = 30_000_000.0;
+        assert!(
+            overlay_1020.is_abundant_network(),
+            "proven 30M <45ms overlay virtual LAN should qualify as abundant"
+        );
+        overlay_1020.set_data_saver(Some(true));
+        assert!(!overlay_1020.is_abundant_network());
+        assert!(overlay_1020.target_h264_bitrate_bps(false, false, false) <= 2_500_000);
     }
 
     #[tokio::test]

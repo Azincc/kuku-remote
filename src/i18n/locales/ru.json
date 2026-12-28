@@ -597,7 +597,9 @@
     "fbRemoteHostDisabledErr": "Экспорт журналов диагностики отключён на этом удалённом хосте. Включите его в центре безопасности хоста.",
     "fbRemoteHostUnsupportedErr": "Эта версия удалённого хоста пока не поддерживает удалённый экспорт журналов диагностики.",
     "fbRemoteHostFetchFailedErr": "Не удалось получить журнал удалённого хоста: {err}",
-    "fbDuplicateAlreadySubmittedToast": "Ваш отзыв уже отправлен; открываем историю."
+    "fbDuplicateAlreadySubmittedToast": "Ваш отзыв уже отправлен; открываем историю.",
+    "ssoBrowserLoginBtn": "Войти через системный браузер",
+    "turnstileFallbackBrowserLoginBtn": "Войти через системный браузер"
   },
   "hosts": {
     "sectionTitle": "Сеть устройств",
@@ -1355,7 +1357,12 @@
     "winKeyHookBlockedDismiss": "Закрыть уведомление",
     "resOrientationLandscape": "Альбомная",
     "resOrientationPortrait": "Книжная",
-    "hostOtaCompletedToast": "Хост обновлён до v{version}"
+    "hostOtaCompletedToast": "Хост обновлён до v{version}",
+    "proViewOnlyShort": "Только просмотр",
+    "proControllingShort": "Управление",
+    "proViewOnlySwitchToControlTitle": "Сейчас режим «Только просмотр». Нажмите, чтобы перейти в режим управления.",
+    "proControllingSwitchToViewOnlyTitle": "Сейчас режим управления. Нажмите, чтобы перейти в режим «Только просмотр».",
+    "errVirtualDisplayWin10AdapterInitFailed": "Не удалось инициализировать виртуальный дисплей Windows 10: совместимый драйвер был применён автоматически, но система не предоставила доступный видеовыход. Проверьте Windows Update, обновите драйвер видеокарты или перезагрузите ПК и повторите попытку."
   },
   "drawer": {
     "targetDeviceLabel": "Целевое устройство / ВМ",
@@ -3327,7 +3334,9 @@
     "postEncCodeHint": "Задайте пароль перед копированием.",
     "copyEncryptedEnc1Btn": "Коп. kuku-relay://enc1/...",
     "addAnotherBtn": "Добавить ещё",
-    "doneBtn": "Готово"
+    "doneBtn": "Готово",
+    "reverseProxyTlsToggle": "За обратным прокси TLS 443 Nginx / Traefik / Caddy (домен wss://)",
+    "reverseProxyHint": "Проксируйте HTTPS 443 на 127.0.0.1:{port} с заголовками WebSocket (Upgrade / Connection); открывать внутренний нешифрованный порт наружу не требуется."
   },
   "relaySync": {
     "importCodeBtn": "Импорт кода",

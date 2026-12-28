@@ -26,6 +26,8 @@ use std::path::PathBuf;
 
 #[cfg(any(target_os = "windows", test))]
 pub const VDD_RELEASE_VERSION: &str = "26.12.3";
+#[cfg(any(target_os = "windows", test))]
+pub const VDD_WIN10_RELEASE_VERSION: &str = "24.12.24";
 
 #[cfg(any(target_os = "windows", test))]
 pub const VDD_X64_ZIP_NAME: &str = "VirtualDisplayDriver-x64.Driver.Only.zip";
@@ -39,22 +41,91 @@ pub const VDD_ARM64_ZIP_NAME: &str = "VirtualDisplayDriver-ARM64.Driver.Only.zip
 pub const VDD_ARM64_SHA256: &str =
     "7cab01391c58219fd37d04d01114a1f9b55241c321b3b0b074ffbaa3868c2274";
 
+#[cfg(any(target_os = "windows", test))]
+pub const VDD_WIN10_X64_ZIP_NAME: &str = "VirtualDisplayDriver-x64.Win10.Driver.Only.zip";
+#[cfg(any(target_os = "windows", test))]
+pub const VDD_WIN10_X64_SHA256: &str =
+    "f93e7ce3d640c83c419b1b72d2c83b2d8e34d83e8b7ba11f3328a40d2da82fa4";
+
+#[cfg(any(target_os = "windows", test))]
+pub const VDD_WIN10_ARM64_ZIP_NAME: &str = "VirtualDisplayDriver-ARM64.Win10.Driver.Only.zip";
+#[cfg(any(target_os = "windows", test))]
+pub const VDD_WIN10_ARM64_SHA256: &str =
+    "1d3744e474c7513b24b465b5d10fb39bacb8023b6252f9e90921dcb8ab8a0c99";
+
 /// Offline-bundled MIT-licensed, SignPath-signed `Virtual-Display-Driver` (`MttVDD`) driver-only
-/// archives (`~185 KB` x64 + `~182 KB` ARM64), compiled ONLY into Windows binaries and unit tests
-/// so offline / intranet / headless Windows machines never fail waiting for internet downloads.
+/// archives (`26.12.3` for Windows 11 `IddCx 1.11` and `24.12.24` for Windows 10 `IddCx 1.10`),
+/// compiled ONLY into Windows binaries and unit tests so non-Windows binaries remain zero-overhead
+/// while offline / intranet / headless Windows machines never fail waiting for internet downloads.
 #[cfg(any(target_os = "windows", test))]
 const BUNDLED_VDD_X64_ZIP: &[u8] =
     include_bytes!("../../src-tauri/windows/vdd/VirtualDisplayDriver-x64.Driver.Only.zip");
 #[cfg(any(target_os = "windows", test))]
 const BUNDLED_VDD_ARM64_ZIP: &[u8] =
     include_bytes!("../../src-tauri/windows/vdd/VirtualDisplayDriver-ARM64.Driver.Only.zip");
+#[cfg(any(target_os = "windows", test))]
+const EMBEDDED_VDD_WIN10_X64_ZIP: &[u8] =
+    include_bytes!("../../src-tauri/windows/vdd/VirtualDisplayDriver-x64.Win10.Driver.Only.zip");
+#[cfg(any(target_os = "windows", test))]
+const EMBEDDED_VDD_WIN10_ARM64_ZIP: &[u8] =
+    include_bytes!("../../src-tauri/windows/vdd/VirtualDisplayDriver-ARM64.Win10.Driver.Only.zip");
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VddDriverVariant {
+    /// MttVDD `24.12.24` (`IddCx 1.10` / `UmdfExtensions = IddCx0102`) for Windows 10 (`1..22000`).
+    Win10Legacy2412,
+    /// MttVDD `26.12.3` (`IddCx 1.11`) for Windows 11 (`>= 22000` or unknown `0`).
+    Win11IddCx111,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl VddDriverVariant {
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Win10Legacy2412 => "win10_24.12.24",
+            Self::Win11IddCx111 => "win11_26.12.3",
+        }
+    }
+
+    pub const fn release_version(self) -> &'static str {
+        match self {
+            Self::Win10Legacy2412 => VDD_WIN10_RELEASE_VERSION,
+            Self::Win11IddCx111 => VDD_RELEASE_VERSION,
+        }
+    }
+}
+
+/// Selects the compatible `MttVDD` driver build for the host Windows OS build number:
+/// - Windows 10 (`1..22000`, e.g. 19041–19045 / LTSC 2021) -> `Win10Legacy2412` (`24.12.24`)
+/// - Windows 11 (`>= 22000`) or unknown (`0`) -> `Win11IddCx111` (`26.12.3`)
+#[cfg(any(target_os = "windows", test))]
+pub const fn select_vdd_driver_variant_for_build(os_build: u32) -> VddDriverVariant {
+    if is_windows_10_build(os_build) {
+        VddDriverVariant::Win10Legacy2412
+    } else {
+        VddDriverVariant::Win11IddCx111
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn bundled_vdd_archive_bytes_for_variant(
+    arch: WindowsDriverArch,
+    variant: VddDriverVariant,
+) -> &'static [u8] {
+    match (variant, arch) {
+        (VddDriverVariant::Win10Legacy2412, WindowsDriverArch::X64) => EMBEDDED_VDD_WIN10_X64_ZIP,
+        (VddDriverVariant::Win10Legacy2412, WindowsDriverArch::Arm64) => {
+            EMBEDDED_VDD_WIN10_ARM64_ZIP
+        }
+        (VddDriverVariant::Win11IddCx111, WindowsDriverArch::X64) => BUNDLED_VDD_X64_ZIP,
+        (VddDriverVariant::Win11IddCx111, WindowsDriverArch::Arm64) => BUNDLED_VDD_ARM64_ZIP,
+    }
+}
 
 #[cfg(any(target_os = "windows", test))]
 pub fn bundled_vdd_archive_bytes(arch: WindowsDriverArch) -> &'static [u8] {
-    match arch {
-        WindowsDriverArch::X64 => BUNDLED_VDD_X64_ZIP,
-        WindowsDriverArch::Arm64 => BUNDLED_VDD_ARM64_ZIP,
-    }
+    bundled_vdd_archive_bytes_for_variant(arch, VddDriverVariant::Win11IddCx111)
 }
 
 #[cfg(target_os = "windows")]
@@ -81,6 +152,9 @@ pub enum WindowsDriverArch {
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone)]
 pub struct VddArchiveSpec {
+    pub variant: VddDriverVariant,
+    pub version: &'static str,
+    pub variant_slug: &'static str,
     pub arch_slug: &'static str,
     pub zip_name: &'static str,
     pub sha256_hex: &'static str,
@@ -88,24 +162,57 @@ pub struct VddArchiveSpec {
 }
 
 #[cfg(any(target_os = "windows", test))]
-pub fn vdd_archive_spec(arch: WindowsDriverArch) -> VddArchiveSpec {
-    let (arch_slug, zip_name, sha256_hex) = match arch {
-        WindowsDriverArch::X64 => ("x64", VDD_X64_ZIP_NAME, VDD_X64_SHA256),
-        WindowsDriverArch::Arm64 => ("arm64", VDD_ARM64_ZIP_NAME, VDD_ARM64_SHA256),
+pub fn vdd_archive_spec_for_variant(
+    arch: WindowsDriverArch,
+    variant: VddDriverVariant,
+) -> VddArchiveSpec {
+    let version = variant.release_version();
+    let variant_slug = variant.slug();
+    let (arch_slug, zip_name, upstream_zip_name, sha256_hex) = match (variant, arch) {
+        (VddDriverVariant::Win10Legacy2412, WindowsDriverArch::X64) => (
+            "x64",
+            VDD_WIN10_X64_ZIP_NAME,
+            VDD_X64_ZIP_NAME,
+            VDD_WIN10_X64_SHA256,
+        ),
+        (VddDriverVariant::Win10Legacy2412, WindowsDriverArch::Arm64) => (
+            "arm64",
+            VDD_WIN10_ARM64_ZIP_NAME,
+            VDD_ARM64_ZIP_NAME,
+            VDD_WIN10_ARM64_SHA256,
+        ),
+        (VddDriverVariant::Win11IddCx111, WindowsDriverArch::X64) => (
+            "x64",
+            VDD_X64_ZIP_NAME,
+            VDD_X64_ZIP_NAME,
+            VDD_X64_SHA256,
+        ),
+        (VddDriverVariant::Win11IddCx111, WindowsDriverArch::Arm64) => (
+            "arm64",
+            VDD_ARM64_ZIP_NAME,
+            VDD_ARM64_ZIP_NAME,
+            VDD_ARM64_SHA256,
+        ),
     };
     VddArchiveSpec {
+        variant,
+        version,
+        variant_slug,
         arch_slug,
         zip_name,
         sha256_hex,
         mirror_urls: [
+            format!("https://downloads.kukuvm.com/drivers/vdd/{version}/{zip_name}"),
             format!(
-                "https://downloads.kukuvm.com/drivers/vdd/{VDD_RELEASE_VERSION}/{zip_name}"
-            ),
-            format!(
-                "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/{VDD_RELEASE_VERSION}/{zip_name}"
+                "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/{version}/{upstream_zip_name}"
             ),
         ],
     }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn vdd_archive_spec(arch: WindowsDriverArch) -> VddArchiveSpec {
+    vdd_archive_spec_for_variant(arch, VddDriverVariant::Win11IddCx111)
 }
 
 /// Encodes a command for `\\.\pipe\MTTVirtualDisplayPipe` in NUL-terminated `UTF-16LE` (`wchar_t`),
@@ -222,11 +329,137 @@ pub fn select_preferred_gpu_friendly_name_from_candidates(
     select_preferred_gpu_for_dwm_candidates(&expanded)
 }
 
-/// Returns `true` when Windows supports `IddCx >= 1.4` D3D12 SwapChain (`MttVDD 26.12.3` default)
-/// on Windows 10 2004+ / Windows 11 (`build >= 19041`, or unknown `0`).
+/// Returns `true` when Windows should default to D3D12 SwapChain (`MttVDD 26.12.3` on Windows 11,
+/// `build >= 22000`, or unknown `0`). Windows 10 (`build < 22000`) directly uses D3D11 SwapChain
+/// with `MttVDD 24.12.24` instead of probing D3D12 first and falling back.
 #[cfg(any(target_os = "windows", test))]
 pub const fn should_enable_d3d12_swapchain_for_build(os_build: u32) -> bool {
-    os_build == 0 || os_build >= 19_041
+    os_build == 0 || os_build >= 22_000
+}
+
+/// Returns `true` when a Windows 10 host needs an automatic forced downgrade/reinstall from
+/// an incompatible `MttVDD 26.12.3` driver to `Win10Legacy2412` (`24.12.24`).
+///
+/// - Never forces a reinstall on Windows 11 (`Win11IddCx111`).
+/// - Never loops once `driver_variant` or `version` already matches `Win10Legacy2412`.
+/// - Never clobbers a working external user-installed driver (`mtt_adapter_count > 0` with no
+///   KuKu-managed record).
+#[cfg(any(target_os = "windows", test))]
+pub fn should_force_vdd_variant_reinstall(
+    target_variant: VddDriverVariant,
+    recorded_variant: Option<&str>,
+    recorded_version: Option<&str>,
+    mtt_adapter_count: u32,
+) -> bool {
+    if target_variant != VddDriverVariant::Win10Legacy2412 {
+        return false;
+    }
+    let variant_matches = recorded_variant
+        .map(str::trim)
+        .is_some_and(|v| v.eq_ignore_ascii_case(target_variant.slug()))
+        || recorded_version
+            .map(str::trim)
+            .is_some_and(|v| v.eq_ignore_ascii_case(target_variant.release_version()));
+    if variant_matches {
+        return false;
+    }
+    let has_kuku_record = recorded_variant.is_some_and(|v| !v.trim().is_empty())
+        || recorded_version.is_some_and(|v| !v.trim().is_empty());
+    has_kuku_record || mtt_adapter_count == 0
+}
+
+/// Parses `pnputil /enum-drivers` stdout (locale-independent across English, Chinese, and other
+/// Windows display languages) and returns every published `oemXX.inf` belonging to `mttvdd.inf`
+/// whose driver version is incompatible with Windows 10 (`major >= 12`, e.g. `26.12.3.103`, or
+/// unparseable), leaving `24.12.24` (`11.30.4.434` / `11.34.52.718`) intact.
+#[cfg(any(target_os = "windows", test))]
+pub fn parse_incompatible_mttvdd_oem_infs_from_pnputil_output(output: &str) -> Vec<String> {
+    fn parse_four_part_version(token: &str) -> Option<(u32, u32, u32, u32)> {
+        let mut parts = token.trim().split('.');
+        let a = parts.next()?.parse::<u32>().ok()?;
+        let b = parts.next()?.parse::<u32>().ok()?;
+        let c = parts.next()?.parse::<u32>().ok()?;
+        let d = parts.next()?.parse::<u32>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((a, b, c, d))
+    }
+
+    fn is_oem_inf_name(token: &str) -> bool {
+        let low = token.to_ascii_lowercase();
+        let Some(rest) = low.strip_prefix("oem") else {
+            return false;
+        };
+        let Some(digits) = rest.strip_suffix(".inf") else {
+            return false;
+        };
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    let mut result = Vec::new();
+    let normalized = output.replace("\r\n", "\n");
+    for block in normalized.split("\n\n") {
+        let mut oem_inf: Option<String> = None;
+        let mut is_mttvdd = false;
+        let mut parsed_version: Option<(u32, u32, u32, u32)> = None;
+
+        for line in block.lines() {
+            let rhs = line
+                .split_once(':')
+                .or_else(|| line.split_once('：'))
+                .map(|(_, v)| v.trim())
+                .unwrap_or_else(|| line.trim());
+            if rhs.is_empty() {
+                continue;
+            }
+            if rhs.eq_ignore_ascii_case("mttvdd.inf") {
+                is_mttvdd = true;
+            }
+            for tok in rhs.split_whitespace() {
+                if oem_inf.is_none() && is_oem_inf_name(tok) {
+                    oem_inf = Some(tok.to_ascii_lowercase());
+                }
+                if parsed_version.is_none()
+                    && let Some(ver) = parse_four_part_version(tok)
+                {
+                    parsed_version = Some(ver);
+                }
+            }
+        }
+
+        if is_mttvdd
+            && let Some(oem) = oem_inf
+            && parsed_version.is_none_or(|(major, _, _, _)| major >= 12)
+            && !result.contains(&oem)
+        {
+            result.push(oem);
+        }
+    }
+    result
+}
+
+/// Resolves a driver file inside `dir` case-insensitively (e.g. matching lowercase `mttvdd.cat`
+/// from MttVDD `24.12.24` archives alongside `MttVDD.cat`).
+#[cfg(any(target_os = "windows", test))]
+pub fn find_vdd_file_case_insensitive(dir: &Path, expected_name: &str) -> Option<std::path::PathBuf> {
+    let direct = dir.join(expected_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(expected_name))
+        {
+            return Some(p);
+        }
+    }
+    None
 }
 
 /// Returns `true` when `os_build` identifies Windows 10 (`1..22000`), where `MttVDD 26.12.3`
@@ -401,13 +634,17 @@ pub fn classify_windows_vdd_host_status(
             ),
         )
     } else if pipe_reachable {
+        let target_variant = select_vdd_driver_variant_for_build(os_build);
         let detail = if is_windows_10_build(os_build) {
             format!(
-                "Driver pipe ({driver_name}) is alive with 0 initialized display outputs; Windows 10 build {os_build} compatibility / IddCx adapter init failed for MttVDD {VDD_RELEASE_VERSION} (GPU: {preferred_gpu})"
+                "Driver pipe ({driver_name}) is alive with 0 initialized display outputs; Windows 10 build {os_build} compatibility / IddCx adapter init failed for MttVDD {} (driver_variant={}, GPU: {preferred_gpu})",
+                target_variant.release_version(),
+                target_variant.slug(),
             )
         } else {
             format!(
-                "Driver pipe ({driver_name}) is alive with 0 initialized display outputs (GPU: {preferred_gpu}); recovery will run automatically when needed"
+                "Driver pipe ({driver_name}) is alive with 0 initialized display outputs (driver_variant={}, GPU: {preferred_gpu}); recovery will run automatically when needed",
+                target_variant.slug(),
             )
         };
         ("driver_disabled".to_owned(), detail)
@@ -419,10 +656,13 @@ pub fn classify_windows_vdd_host_status(
             ),
         )
     } else {
+        let target_variant = select_vdd_driver_variant_for_build(os_build);
         (
             "driver_missing".to_owned(),
             format!(
-                "Offline-bundled MttVDD {VDD_RELEASE_VERSION} ready to install (GPU: {preferred_gpu})"
+                "Offline-bundled MttVDD {} ({}) ready to install (GPU: {preferred_gpu})",
+                target_variant.release_version(),
+                target_variant.slug(),
             ),
         )
     }
@@ -563,6 +803,21 @@ pub fn render_vdd_settings_xml_with_swapchain(
         ));
     }
 
+    let legacy_options_xml = if d3d12_swapchain {
+        ""
+    } else {
+        "    <options>\n\
+        <CustomEdid>false</CustomEdid>\n\
+        <PreventSpoof>false</PreventSpoof>\n\
+        <EdidCeaOverride>false</EdidCeaOverride>\n\
+        <HardwareCursor>true</HardwareCursor>\n\
+        <SDR10bit>false</SDR10bit>\n\
+        <HDRPlus>false</HDRPlus>\n\
+        <logging>false</logging>\n\
+        <debuglogging>false</debuglogging>\n\
+    </options>\n"
+    };
+
     format!(
         "<?xml version='1.0' encoding='utf-8'?>\n\
 <vdd_settings>\n\
@@ -604,7 +859,7 @@ pub fn render_vdd_settings_xml_with_swapchain(
         <VirtualI2c>false</VirtualI2c>\n\
         <StaticDesktopReencodeFrameCount>0</StaticDesktopReencodeFrameCount>\n\
     </iddcx>\n\
-</vdd_settings>\n"
+{legacy_options_xml}</vdd_settings>\n"
     )
 }
 
@@ -902,8 +1157,29 @@ mod imp {
     struct KukuManagedVddState {
         kuku_managed: bool,
         version: String,
+        #[serde(default)]
+        driver_variant: String,
         arch: String,
         custom_modes: Vec<(u32, u32, u32)>,
+    }
+
+    fn current_target_vdd_variant() -> VddDriverVariant {
+        select_vdd_driver_variant_for_build(detect_windows_os_build())
+    }
+
+    fn current_target_vdd_spec() -> VddArchiveSpec {
+        let arch = detect_windows_native_driver_arch();
+        let variant = current_target_vdd_variant();
+        vdd_archive_spec_for_variant(arch, variant)
+    }
+
+    fn mark_kuku_managed_vdd_installed(spec: &VddArchiveSpec) {
+        let mut st = load_kuku_managed_state().unwrap_or_default();
+        st.kuku_managed = true;
+        st.version = spec.version.to_owned();
+        st.driver_variant = spec.variant_slug.to_owned();
+        st.arch = spec.arch_slug.to_owned();
+        save_kuku_managed_state(&st);
     }
 
     #[repr(C)]
@@ -1603,6 +1879,7 @@ mod imp {
 
     pub struct WindowsVddEnvProbe {
         pub os_build: u32,
+        pub driver_variant: VddDriverVariant,
         pub os_compatible: bool,
         pub iddcx_present: bool,
         pub wudf_registered: bool,
@@ -1613,6 +1890,7 @@ mod imp {
 
     pub fn probe_windows_vdd_environment() -> WindowsVddEnvProbe {
         let os_build = detect_windows_os_build();
+        let driver_variant = select_vdd_driver_variant_for_build(os_build);
         let iddcx_present = is_windows_iddcx_present();
         // `IddCx0102` requires Windows 10 1809+ (build >= 17763) and `IddCx.dll`.
         let os_compatible = (os_build == 0 || os_build >= 17_763) && iddcx_present;
@@ -1622,6 +1900,7 @@ mod imp {
         let preferred_gpu = detect_preferred_windows_gpu_friendly_name();
         WindowsVddEnvProbe {
             os_build,
+            driver_variant,
             os_compatible,
             iddcx_present,
             wudf_registered,
@@ -1709,12 +1988,13 @@ mod imp {
 
     pub fn format_vdd_env_telemetry_fields() -> String {
         let os_build = detect_windows_os_build();
+        let variant_slug = select_vdd_driver_variant_for_build(os_build).slug();
         let iddcx_present = is_windows_iddcx_present();
         let pipe_reachable = is_mtt_vdd_pipe_reachable();
         let mtt_adapter_count = count_mtt_display_adapters();
         let xml_summary = current_vdd_xml_diag_summary();
         format!(
-            "os_build={os_build} iddcx_present={iddcx_present} pipe_reachable={pipe_reachable} mtt_adapter_count={mtt_adapter_count} xml=({xml_summary})"
+            "os_build={os_build} driver_variant={variant_slug} iddcx_present={iddcx_present} pipe_reachable={pipe_reachable} mtt_adapter_count={mtt_adapter_count} xml=({xml_summary})"
         )
     }
 
@@ -1735,7 +2015,8 @@ mod imp {
 
         let mut st = load_kuku_managed_state().unwrap_or_else(|| KukuManagedVddState {
             kuku_managed: true,
-            version: VDD_RELEASE_VERSION.to_owned(),
+            version: String::new(),
+            driver_variant: String::new(),
             arch: match detect_windows_native_driver_arch() {
                 WindowsDriverArch::X64 => "x64".to_owned(),
                 WindowsDriverArch::Arm64 => "arm64".to_owned(),
@@ -1815,7 +2096,8 @@ mod imp {
 
         let mut st = managed_opt.take().unwrap_or_else(|| KukuManagedVddState {
             kuku_managed: true,
-            version: VDD_RELEASE_VERSION.to_owned(),
+            version: String::new(),
+            driver_variant: String::new(),
             arch: match detect_windows_native_driver_arch() {
                 WindowsDriverArch::X64 => "x64".to_owned(),
                 WindowsDriverArch::Arm64 => "arm64".to_owned(),
@@ -2228,6 +2510,45 @@ mod imp {
         }
     }
 
+    /// Removes incompatible `MttVDD` driver packages (e.g. `26.12.3.103`, which requires IddCx 1.11)
+    /// from the Windows Driver Store on Windows 10 so Windows PnP does not reject or roll back the
+    /// downgrade to `MttVDD 24.12.24` (`11.30.4.434` / `11.34.52.718`).
+    fn purge_incompatible_mttvdd_driver_packages_on_win10() -> Vec<String> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let Ok(out) = std::process::Command::new("pnputil")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/enum-drivers", "/class", "Display"])
+            .output()
+        else {
+            return Vec::new();
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let oems = parse_incompatible_mttvdd_oem_infs_from_pnputil_output(&stdout);
+        let mut removed = Vec::new();
+        for oem in &oems {
+            let ok = std::process::Command::new("pnputil")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/delete-driver", oem.as_str(), "/uninstall", "/force"])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            kuku_proto::record_diag(
+                if ok {
+                    kuku_proto::DiagLevel::Info
+                } else {
+                    kuku_proto::DiagLevel::Warn
+                },
+                "win.vdd",
+                &format!("win10_downgrade pnputil_delete_driver oem={oem} ok={ok}"),
+            );
+            if ok {
+                removed.push(oem.clone());
+            }
+        }
+        removed
+    }
+
     fn prestage_inf_in_driver_store(inf_path: &Path) {
         type DiInstallDriverWFn =
             unsafe extern "system" fn(*mut c_void, *const u16, u32, *mut i32) -> i32;
@@ -2256,8 +2577,9 @@ mod imp {
     }
 
     /// Elevated in-process installer: trusts SignPath publisher cert from `MttVDD.cat`, writes
-    /// `vdd_settings.xml` + `VDDPATH`, creates or enables `Root\MttVDD`, and binds `MttVDD.inf`
-    /// non-interactively via `UpdateDriverForPlugAndPlayDevicesW`.
+    /// `vdd_settings.xml` + `VDDPATH`, purges incompatible `26.12.3` OEM packages when downgrading
+    /// on Windows 10, creates or enables `Root\MttVDD`, and force-binds `MttVDD.inf`
+    /// non-interactively via `UpdateDriverForPlugAndPlayDevicesW(..., INSTALLFLAG_FORCE | ...)`.
     pub fn apply_extracted_vdd_install_elevated(
         extracted_driver_dir: &Path,
         width: u32,
@@ -2265,34 +2587,69 @@ mod imp {
         refresh_rate: u32,
         initial_count: u32,
     ) -> Result<(), String> {
-        let inf_src = extracted_driver_dir.join("MttVDD.inf");
-        let cat_src = extracted_driver_dir.join("MttVDD.cat");
-        let dll_src = extracted_driver_dir.join("MttVDD.dll");
-        if !inf_src.is_file() || !cat_src.is_file() || !dll_src.is_file() {
+        let Some(inf_src) = find_vdd_file_case_insensitive(extracted_driver_dir, "MttVDD.inf")
+        else {
             return Err(format!(
-                "extracted VDD folder {} is incomplete",
+                "extracted VDD folder {} is missing MttVDD.inf",
                 extracted_driver_dir.display()
             ));
-        }
+        };
+        let Some(cat_src) = find_vdd_file_case_insensitive(extracted_driver_dir, "MttVDD.cat")
+        else {
+            return Err(format!(
+                "extracted VDD folder {} is missing MttVDD.cat",
+                extracted_driver_dir.display()
+            ));
+        };
+        let Some(dll_src) = find_vdd_file_case_insensitive(extracted_driver_dir, "MttVDD.dll")
+        else {
+            return Err(format!(
+                "extracted VDD folder {} is missing MttVDD.dll",
+                extracted_driver_dir.display()
+            ));
+        };
 
-        // Copy driver files into permanent `C:\ProgramData\KuKuRemote\vdd\driver\<arch>\` if staged elsewhere.
-        let arch = detect_windows_native_driver_arch();
-        let spec = vdd_archive_spec(arch);
+        // Copy driver files into permanent variant-isolated
+        // `C:\ProgramData\KuKuRemote\vdd\driver\<variant>\<arch>\` if staged elsewhere.
+        let spec = current_target_vdd_spec();
         let perm_dir = PathBuf::from(KUKU_VDD_ROOT_DIR)
             .join("driver")
+            .join(spec.variant_slug)
             .join(spec.arch_slug);
         if perm_dir != extracted_driver_dir {
             std::fs::create_dir_all(&perm_dir)
                 .map_err(|e| format!("unable to create {}: {e}", perm_dir.display()))?;
-            for fname in ["MttVDD.inf", "MttVDD.cat", "MttVDD.dll", "vdd_settings.xml"] {
-                let s = extracted_driver_dir.join(fname);
-                if s.is_file() {
-                    let _ = std::fs::copy(&s, perm_dir.join(fname));
-                }
+            for (src, canonical_name) in [
+                (&inf_src, "MttVDD.inf"),
+                (&cat_src, "MttVDD.cat"),
+                (&dll_src, "MttVDD.dll"),
+            ] {
+                std::fs::copy(src, perm_dir.join(canonical_name)).map_err(|e| {
+                    format!(
+                        "unable to copy {} -> {}: {e}",
+                        src.display(),
+                        perm_dir.join(canonical_name).display()
+                    )
+                })?;
+            }
+            if let Some(xml_src) =
+                find_vdd_file_case_insensitive(extracted_driver_dir, "vdd_settings.xml")
+            {
+                let _ = std::fs::copy(xml_src, perm_dir.join("vdd_settings.xml"));
             }
         }
-        let inf_path = perm_dir.join("MttVDD.inf");
-        let cat_path = perm_dir.join("MttVDD.cat");
+        let inf_path = find_vdd_file_case_insensitive(&perm_dir, "MttVDD.inf")
+            .unwrap_or_else(|| perm_dir.join("MttVDD.inf"));
+        let cat_path = find_vdd_file_case_insensitive(&perm_dir, "MttVDD.cat")
+            .unwrap_or_else(|| perm_dir.join("MttVDD.cat"));
+
+        let prev_state = load_kuku_managed_state();
+        let force_variant_reinstall = should_force_vdd_variant_reinstall(
+            spec.variant,
+            prev_state.as_ref().map(|s| s.driver_variant.as_str()),
+            prev_state.as_ref().map(|s| s.version.as_str()),
+            count_mtt_display_adapters(),
+        );
 
         let xml_count = effective_vdd_xml_monitor_count(initial_count);
         let sync = sync_mtt_vdd_settings_on_disk(
@@ -2302,7 +2659,22 @@ mod imp {
         );
         trust_catalog_authenticode_publisher(&cat_path);
 
-        if initial_count == 0
+        if force_variant_reinstall {
+            let _ = disable_existing_mttvdd_device_node();
+            let pipe_stopped = wait_for_mtt_vdd_pipe_stopped(2_500);
+            let purged = purge_incompatible_mttvdd_driver_packages_on_win10();
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "win.vdd",
+                &format!(
+                    "apply_vdd_install win10_downgrade_prep driver_variant={} pipe_stopped={pipe_stopped} purged_oems={purged:?}",
+                    spec.variant_slug,
+                ),
+            );
+        }
+
+        if !force_variant_reinstall
+            && initial_count == 0
             && is_mtt_vdd_wudf_registered()
             && disable_existing_mttvdd_device_node().is_ok_and(|had| had)
         {
@@ -2313,7 +2685,7 @@ mod imp {
         let had_node = enable_existing_mttvdd_device_node()?;
         if !had_node {
             create_root_mttvdd_device_node(&inf_path)?;
-        } else if initial_count > 0 && is_mtt_vdd_pipe_reachable() {
+        } else if !force_variant_reinstall && initial_count > 0 && is_mtt_vdd_pipe_reachable() {
             if sync.xml_changed {
                 let _ = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
             } else if sync.count_changed {
@@ -2341,9 +2713,12 @@ mod imp {
         if ok == 0 {
             let err = unsafe { GetLastError() };
             return Err(format!(
-                "UpdateDriverForPlugAndPlayDevicesW failed for Root\\MttVDD (Win32 err={err:#010x})"
+                "UpdateDriverForPlugAndPlayDevicesW failed for Root\\MttVDD (driver_variant={}, Win32 err={err:#010x})",
+                spec.variant_slug,
             ));
         }
+
+        mark_kuku_managed_vdd_installed(&spec);
 
         if initial_count == 0 {
             for _ in 0..10u8 {
@@ -2355,6 +2730,10 @@ mod imp {
             let _ = disable_existing_mttvdd_device_node()?;
             let _ = wait_for_mtt_vdd_pipe_stopped(2_500);
             return Ok(());
+        }
+
+        if force_variant_reinstall {
+            let _ = enable_existing_mttvdd_device_node();
         }
 
         // Wait up to ~5.6s for `WUDFHost.exe` to start `MttVDD.dll` and publish `MTTVirtualDisplayPipe`.
@@ -2457,6 +2836,7 @@ mod imp {
         if elevated {
             PathBuf::from(KUKU_VDD_ROOT_DIR)
                 .join("driver")
+                .join(spec.variant_slug)
                 .join(spec.arch_slug)
         } else {
             std::env::var_os("LOCALAPPDATA")
@@ -2464,6 +2844,7 @@ mod imp {
                 .unwrap_or_else(std::env::temp_dir)
                 .join("KuKuRemote")
                 .join("vdd_staging")
+                .join(spec.variant_slug)
                 .join(spec.arch_slug)
         }
     }
@@ -2601,6 +2982,7 @@ mod imp {
 
         let final_mtt_count = poll_mtt_display_adapters(10, 150);
         let os_build = detect_windows_os_build();
+        let variant = select_vdd_driver_variant_for_build(os_build);
         let iddcx_present = is_windows_iddcx_present();
         let pipe_reachable = is_mtt_vdd_pipe_reachable();
         let xml_summary = current_vdd_xml_diag_summary();
@@ -2613,15 +2995,18 @@ mod imp {
             },
             "win.vdd",
             &format!(
-                "ensure_vdd zero_output_pnp_recovery elapsed_ms={} desired_count={desired_xml_count} force_pnp={force_safe_xml_pnp_bounce} elevated={elevated} reload_ok={reload_ok} count_ok={count_ok} safe_xml_written={safe_xml_written} pipe_stopped={pipe_stopped} pipe_restarted={pipe_restarted} pnp_err={} os_build={os_build} iddcx_present={iddcx_present} pipe_reachable={pipe_reachable} mtt_adapter_count={final_mtt_count} xml=({xml_summary})",
+                "ensure_vdd zero_output_pnp_recovery elapsed_ms={} desired_count={desired_xml_count} force_pnp={force_safe_xml_pnp_bounce} elevated={elevated} reload_ok={reload_ok} count_ok={count_ok} safe_xml_written={safe_xml_written} pipe_stopped={pipe_stopped} pipe_restarted={pipe_restarted} pnp_err={} os_build={os_build} driver_variant={} iddcx_present={iddcx_present} pipe_reachable={pipe_reachable} mtt_adapter_count={final_mtt_count} xml=({xml_summary})",
                 started_at.elapsed().as_millis(),
                 pnp_err.as_deref().unwrap_or("none"),
+                variant.slug(),
             ),
         );
 
         if final_mtt_count == 0 && is_windows_10_build(os_build) {
             let msg = format!(
-                "VIRTUAL_DISPLAY_WIN10_ADAPTER_INIT_FAILED: Windows 10 build {os_build} (iddcx_present={iddcx_present}) rejected MttVDD {VDD_RELEASE_VERSION} IddCx adapter initialization (pipe_reachable={pipe_reachable}, mtt_adapter_count=0, xml=({xml_summary})) after safe-XML D3D11 + PnP power-cycle recovery"
+                "VIRTUAL_DISPLAY_WIN10_ADAPTER_INIT_FAILED: Windows 10 build {os_build} (iddcx_present={iddcx_present}) rejected MttVDD {} (driver_variant={}) IddCx adapter initialization (pipe_reachable={pipe_reachable}, mtt_adapter_count=0, xml=({xml_summary})) after safe-XML D3D11 + PnP power-cycle recovery",
+                variant.release_version(),
+                variant.slug(),
             );
             kuku_proto::record_diag(kuku_proto::DiagLevel::Error, "win.vdd", &msg);
             return Err(msg);
@@ -2663,229 +3048,262 @@ mod imp {
         let started_at = std::time::Instant::now();
         let _guard = VDD_PROVISION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let elevated = crate::desktop_host::is_process_elevated();
+        let arch = detect_windows_native_driver_arch();
+        let os_build = detect_windows_os_build();
+        let target_variant = select_vdd_driver_variant_for_build(os_build);
+        let spec = vdd_archive_spec_for_variant(arch, target_variant);
 
-        if desired_count == 0 {
-            if is_mtt_vdd_wudf_registered() {
-                if is_mtt_vdd_pipe_reachable() && is_kuku_managed_mtt_vdd() {
-                    let _ = disable_mtt_vdd_driver();
+        let managed_state = load_kuku_managed_state();
+        let needs_variant_reinstall = is_mtt_vdd_wudf_registered()
+            && should_force_vdd_variant_reinstall(
+                target_variant,
+                managed_state.as_ref().map(|s| s.driver_variant.as_str()),
+                managed_state.as_ref().map(|s| s.version.as_str()),
+                count_mtt_display_adapters(),
+            );
+        if needs_variant_reinstall {
+            let telemetry = format_vdd_env_telemetry_fields();
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "win.vdd",
+                &format!(
+                    "ensure_vdd win10_variant_downgrade_required elapsed_ms={} desired_count={desired_count} recorded_version={} recorded_variant={} {telemetry}",
+                    started_at.elapsed().as_millis(),
+                    managed_state
+                        .as_ref()
+                        .map(|s| s.version.as_str())
+                        .unwrap_or("none"),
+                    managed_state
+                        .as_ref()
+                        .map(|s| s.driver_variant.as_str())
+                        .unwrap_or("none"),
+                ),
+            );
+        }
+
+        if !needs_variant_reinstall {
+            if desired_count == 0 {
+                if is_mtt_vdd_wudf_registered() {
+                    if is_mtt_vdd_pipe_reachable() && is_kuku_managed_mtt_vdd() {
+                        let _ = disable_mtt_vdd_driver();
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-        } else {
-            // Fast path: `MttVDD` named pipe is already live!
-            if is_mtt_vdd_pipe_reachable() {
-                let mtt_adapter_count = count_mtt_display_adapters();
-                if !elevated
-                    && mtt_adapter_count > 0
-                    && let Some(Ok(())) = crate::win_service::uac_bridge_provision_vdd(
+            } else {
+                // Fast path: `MttVDD` named pipe is already live!
+                if is_mtt_vdd_pipe_reachable() {
+                    let mtt_adapter_count = count_mtt_display_adapters();
+                    if !elevated
+                        && mtt_adapter_count > 0
+                        && let Some(Ok(())) = crate::win_service::uac_bridge_provision_vdd(
+                            "",
+                            width,
+                            height,
+                            refresh_rate,
+                            desired_count,
+                        )
+                    {
+                        let telemetry = format_vdd_env_telemetry_fields();
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Info,
+                            "win.vdd",
+                            &format!(
+                                "ensure_vdd fast_path_pipe uac_bridge_ok elapsed_ms={} desired_count={desired_count} {telemetry}",
+                                started_at.elapsed().as_millis(),
+                            ),
+                        );
+                        return Ok(());
+                    }
+                    let sync = if elevated {
+                        sync_mtt_vdd_settings_on_disk(
+                            desired_count,
+                            Some((width, height, refresh_rate)),
+                            true,
+                        )
+                    } else {
+                        let desired_xml_count = effective_vdd_xml_monitor_count(desired_count);
+                        let existing_count = read_existing_mtt_vdd_xml_count();
+                        MttVddXmlSyncOutcome {
+                            xml_changed: false,
+                            count_changed: existing_count != Some(desired_xml_count),
+                        }
+                    };
+                    match decide_mtt_vdd_fast_path_action(
+                        mtt_adapter_count,
+                        sync.xml_changed,
+                        sync.count_changed,
+                    ) {
+                        MttVddFastPathAction::RecoverZeroOutput => {
+                            let telemetry_before = format_vdd_env_telemetry_fields();
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "win.vdd",
+                                &format!(
+                                    "ensure_vdd fast_path_pipe_zero_output_detected elapsed_ms={} desired_count={desired_count} xml_changed={} count_changed={} {telemetry_before}",
+                                    started_at.elapsed().as_millis(),
+                                    sync.xml_changed,
+                                    sync.count_changed,
+                                ),
+                            );
+                            let _ = recover_mtt_vdd_zero_output_locked(
+                                width,
+                                height,
+                                refresh_rate,
+                                desired_count,
+                                elevated,
+                                false,
+                                started_at,
+                            )?;
+                            return Ok(());
+                        }
+                        action => {
+                            // Skip BOTH commands when nothing changed on disk and >= 1 MttVDD adapter
+                            // exists; send at most ONE command (never `RELOAD_DRIVER` + `SETDISPLAYCOUNT`
+                            // back-to-back) because `MttVDD.dll` unconditionally restarts the
+                            // virtual adapter on either command.
+                            let (reload_ok, count_ok, cmd_sent) = match action {
+                                MttVddFastPathAction::NoOp => (true, true, "none"),
+                                MttVddFastPathAction::ReloadDriver => {
+                                    let ok = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
+                                    if ok {
+                                        std::thread::sleep(std::time::Duration::from_millis(250));
+                                        for _ in 0..10u8 {
+                                            if is_mtt_vdd_pipe_reachable() {
+                                                break;
+                                            }
+                                            std::thread::sleep(std::time::Duration::from_millis(120));
+                                        }
+                                    }
+                                    (ok, true, "RELOAD_DRIVER")
+                                }
+                                MttVddFastPathAction::SetDisplayCount => {
+                                    let ok = send_mtt_vdd_pipe_command(&format!(
+                                        "SETDISPLAYCOUNT {desired_count}"
+                                    ));
+                                    if ok {
+                                        std::thread::sleep(std::time::Duration::from_millis(200));
+                                    }
+                                    (true, ok, "SETDISPLAYCOUNT")
+                                }
+                                MttVddFastPathAction::RecoverZeroOutput => unreachable!(),
+                            };
+                            let telemetry = format_vdd_env_telemetry_fields();
+                            kuku_proto::record_diag(
+                                if reload_ok && count_ok {
+                                    kuku_proto::DiagLevel::Info
+                                } else {
+                                    kuku_proto::DiagLevel::Warn
+                                },
+                                "win.vdd",
+                                &format!(
+                                    "ensure_vdd fast_path_pipe elapsed_ms={} desired_count={} xml_changed={} count_changed={} cmd={cmd_sent} reload_ok={} count_ok={} {telemetry}",
+                                    started_at.elapsed().as_millis(),
+                                    desired_count,
+                                    sync.xml_changed,
+                                    sync.count_changed,
+                                    reload_ok,
+                                    count_ok
+                                ),
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+
+                // Second fast path: `MttVDD` UMDF driver is registered in WUDF, just disabled in PnP!
+                if is_mtt_vdd_wudf_registered() {
+                    if elevated {
+                        let sync = sync_mtt_vdd_settings_on_disk(
+                            desired_count,
+                            Some((width, height, refresh_rate)),
+                            true,
+                        );
+                        if let Ok(true) = enable_existing_mttvdd_device_node() {
+                            let pipe_wait_deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(8);
+                            while std::time::Instant::now() < pipe_wait_deadline {
+                                if is_mtt_vdd_pipe_reachable() {
+                                    // Enabling the WUDF device node loads the freshly written
+                                    // `vdd_settings.xml` directly from disk; sending
+                                    // `SETDISPLAYCOUNT` here would trigger a redundant second
+                                    // adapter restart in `MttVDD.dll`.
+                                    let count_skipped = true;
+                                    let count_ok = true;
+                                    let telemetry = format_vdd_env_telemetry_fields();
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Info,
+                                        "win.vdd",
+                                        &format!(
+                                            "ensure_vdd fast_path_wudf_enabled elapsed_ms={} desired_count={} xml_changed={} count_changed={} reload_skipped=true count_skipped={} count_ok={} {telemetry}",
+                                            started_at.elapsed().as_millis(),
+                                            desired_count,
+                                            sync.xml_changed,
+                                            sync.count_changed,
+                                            count_skipped,
+                                            count_ok
+                                        ),
+                                    );
+                                    return Ok(());
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(150));
+                            }
+                            let telemetry = format_vdd_env_telemetry_fields();
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "win.vdd",
+                                &format!(
+                                    "ensure_vdd fast_path_wudf_pipe_timeout elapsed_ms={} desired_count={} xml_changed={} count_changed={} {telemetry}",
+                                    started_at.elapsed().as_millis(),
+                                    desired_count,
+                                    sync.xml_changed,
+                                    sync.count_changed
+                                ),
+                            );
+                            return Err(
+                                "VIRTUAL_DISPLAY_PIPE_TIMEOUT: Root\\MttVDD is enabled in WUDF but MTTVirtualDisplayPipe did not become reachable within 8s"
+                                    .to_owned(),
+                            );
+                        }
+                    } else if let Some(Ok(())) = crate::win_service::uac_bridge_provision_vdd(
                         "",
                         width,
                         height,
                         refresh_rate,
                         desired_count,
-                    )
-                {
-                    let telemetry = format_vdd_env_telemetry_fields();
-                    kuku_proto::record_diag(
-                        kuku_proto::DiagLevel::Info,
-                        "win.vdd",
-                        &format!(
-                            "ensure_vdd fast_path_pipe uac_bridge_ok elapsed_ms={} desired_count={desired_count} {telemetry}",
-                            started_at.elapsed().as_millis(),
-                        ),
-                    );
-                    return Ok(());
-                }
-                let sync = if elevated {
-                    sync_mtt_vdd_settings_on_disk(
-                        desired_count,
-                        Some((width, height, refresh_rate)),
-                        true,
-                    )
-                } else {
-                    let desired_xml_count = effective_vdd_xml_monitor_count(desired_count);
-                    let existing_count = read_existing_mtt_vdd_xml_count();
-                    MttVddXmlSyncOutcome {
-                        xml_changed: false,
-                        count_changed: existing_count != Some(desired_xml_count),
-                    }
-                };
-                match decide_mtt_vdd_fast_path_action(
-                    mtt_adapter_count,
-                    sync.xml_changed,
-                    sync.count_changed,
-                ) {
-                    MttVddFastPathAction::RecoverZeroOutput => {
-                        let telemetry_before = format_vdd_env_telemetry_fields();
-                        kuku_proto::record_diag(
-                            kuku_proto::DiagLevel::Warn,
-                            "win.vdd",
-                            &format!(
-                                "ensure_vdd fast_path_pipe_zero_output_detected elapsed_ms={} desired_count={desired_count} xml_changed={} count_changed={} {telemetry_before}",
-                                started_at.elapsed().as_millis(),
-                                sync.xml_changed,
-                                sync.count_changed,
-                            ),
-                        );
-                        let _ = recover_mtt_vdd_zero_output_locked(
-                            width,
-                            height,
-                            refresh_rate,
-                            desired_count,
-                            elevated,
-                            false,
-                            started_at,
-                        )?;
-                        return Ok(());
-                    }
-                    action => {
-                        // Skip BOTH commands when nothing changed on disk and >= 1 MttVDD adapter
-                        // exists; send at most ONE command (never `RELOAD_DRIVER` + `SETDISPLAYCOUNT`
-                        // back-to-back) because `MttVDD.dll 26.12.3` unconditionally restarts the
-                        // virtual adapter on either command.
-                        let (reload_ok, count_ok, cmd_sent) = match action {
-                            MttVddFastPathAction::NoOp => (true, true, "none"),
-                            MttVddFastPathAction::ReloadDriver => {
-                                let ok = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
-                                if ok {
-                                    std::thread::sleep(std::time::Duration::from_millis(250));
-                                    for _ in 0..10u8 {
-                                        if is_mtt_vdd_pipe_reachable() {
-                                            break;
-                                        }
-                                        std::thread::sleep(std::time::Duration::from_millis(120));
-                                    }
-                                }
-                                (ok, true, "RELOAD_DRIVER")
-                            }
-                            MttVddFastPathAction::SetDisplayCount => {
-                                let ok = send_mtt_vdd_pipe_command(&format!(
-                                    "SETDISPLAYCOUNT {desired_count}"
-                                ));
-                                if ok {
-                                    std::thread::sleep(std::time::Duration::from_millis(200));
-                                }
-                                (true, ok, "SETDISPLAYCOUNT")
-                            }
-                            MttVddFastPathAction::RecoverZeroOutput => unreachable!(),
-                        };
+                    ) && is_mtt_vdd_pipe_reachable()
+                    {
                         let telemetry = format_vdd_env_telemetry_fields();
                         kuku_proto::record_diag(
-                            if reload_ok && count_ok {
-                                kuku_proto::DiagLevel::Info
-                            } else {
-                                kuku_proto::DiagLevel::Warn
-                            },
+                            kuku_proto::DiagLevel::Info,
                             "win.vdd",
                             &format!(
-                                "ensure_vdd fast_path_pipe elapsed_ms={} desired_count={} xml_changed={} count_changed={} cmd={cmd_sent} reload_ok={} count_ok={} {telemetry}",
+                                "ensure_vdd fast_path_wudf_uac_bridge elapsed_ms={} desired_count={} {telemetry}",
                                 started_at.elapsed().as_millis(),
-                                desired_count,
-                                sync.xml_changed,
-                                sync.count_changed,
-                                reload_ok,
-                                count_ok
+                                desired_count
                             ),
                         );
                         return Ok(());
                     }
-                }
-            }
-
-            // Second fast path: `MttVDD` UMDF driver is registered in WUDF, just disabled in PnP!
-            if is_mtt_vdd_wudf_registered() {
-                if elevated {
-                    let sync = sync_mtt_vdd_settings_on_disk(
-                        desired_count,
-                        Some((width, height, refresh_rate)),
-                        true,
-                    );
-                    if let Ok(true) = enable_existing_mttvdd_device_node() {
-                        let pipe_wait_deadline =
-                            std::time::Instant::now() + std::time::Duration::from_secs(8);
-                        while std::time::Instant::now() < pipe_wait_deadline {
-                            if is_mtt_vdd_pipe_reachable() {
-                                // Enabling the WUDF device node loads the freshly written
-                                // `vdd_settings.xml` directly from disk; sending
-                                // `SETDISPLAYCOUNT` here would trigger a redundant second
-                                // adapter restart in `MttVDD.dll 26.12.3`.
-                                let count_skipped = true;
-                                let count_ok = true;
-                                let telemetry = format_vdd_env_telemetry_fields();
-                                kuku_proto::record_diag(
-                                    kuku_proto::DiagLevel::Info,
-                                    "win.vdd",
-                                    &format!(
-                                        "ensure_vdd fast_path_wudf_enabled elapsed_ms={} desired_count={} xml_changed={} count_changed={} reload_skipped=true count_skipped={} count_ok={} {telemetry}",
-                                        started_at.elapsed().as_millis(),
-                                        desired_count,
-                                        sync.xml_changed,
-                                        sync.count_changed,
-                                        count_skipped,
-                                        count_ok
-                                    ),
-                                );
-                                return Ok(());
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(150));
-                        }
-                        let telemetry = format_vdd_env_telemetry_fields();
-                        kuku_proto::record_diag(
-                            kuku_proto::DiagLevel::Warn,
-                            "win.vdd",
-                            &format!(
-                                "ensure_vdd fast_path_wudf_pipe_timeout elapsed_ms={} desired_count={} xml_changed={} count_changed={} {telemetry}",
-                                started_at.elapsed().as_millis(),
-                                desired_count,
-                                sync.xml_changed,
-                                sync.count_changed
-                            ),
-                        );
-                        return Err(
-                            "VIRTUAL_DISPLAY_PIPE_TIMEOUT: Root\\MttVDD is enabled in WUDF but MTTVirtualDisplayPipe did not become reachable within 8s"
-                                .to_owned(),
-                        );
-                    }
-                } else if let Some(Ok(())) = crate::win_service::uac_bridge_provision_vdd(
-                    "",
-                    width,
-                    height,
-                    refresh_rate,
-                    desired_count,
-                ) && is_mtt_vdd_pipe_reachable()
-                {
-                    let telemetry = format_vdd_env_telemetry_fields();
-                    kuku_proto::record_diag(
-                        kuku_proto::DiagLevel::Info,
-                        "win.vdd",
-                        &format!(
-                            "ensure_vdd fast_path_wudf_uac_bridge elapsed_ms={} desired_count={} {telemetry}",
-                            started_at.elapsed().as_millis(),
-                            desired_count
-                        ),
-                    );
-                    return Ok(());
                 }
             }
         }
 
-        // Full auto-pull & silent install path:
-        let arch = detect_windows_native_driver_arch();
-        let spec = vdd_archive_spec(arch);
+        // Full auto-pull & silent install (or Win10 variant downgrade) path:
         let stage_dir = staging_driver_dir(&spec, elevated);
         let perm_dir = PathBuf::from(KUKU_VDD_ROOT_DIR)
             .join("driver")
+            .join(spec.variant_slug)
             .join(spec.arch_slug);
 
-        let cached_dir = if perm_dir.join("MttVDD.inf").is_file()
-            && perm_dir.join("MttVDD.cat").is_file()
-            && perm_dir.join("MttVDD.dll").is_file()
-        {
+        let has_complete_vdd_files = |dir: &Path| {
+            find_vdd_file_case_insensitive(dir, "MttVDD.inf").is_some()
+                && find_vdd_file_case_insensitive(dir, "MttVDD.cat").is_some()
+                && find_vdd_file_case_insensitive(dir, "MttVDD.dll").is_some()
+        };
+
+        let cached_dir = if has_complete_vdd_files(&perm_dir) {
             Some(perm_dir)
-        } else if stage_dir.join("MttVDD.inf").is_file()
-            && stage_dir.join("MttVDD.cat").is_file()
-            && stage_dir.join("MttVDD.dll").is_file()
-        {
+        } else if has_complete_vdd_files(&stage_dir) {
             Some(stage_dir.clone())
         } else {
             None
@@ -2900,7 +3318,7 @@ mod imp {
             if !has_custom_url {
                 // Offline-first path: extract directly from the SHA-256-verified archive bundled
                 // inside `kuku-remote-app.exe` (0 internet dependency on air-gapped/headless hosts).
-                let bundled = bundled_vdd_archive_bytes(arch);
+                let bundled = bundled_vdd_archive_bytes_for_variant(arch, target_variant);
                 if extract_vdd_driver_zip_verified(bundled, Some(spec.sha256_hex), &stage_dir)
                     .is_ok()
                 {
@@ -2908,8 +3326,8 @@ mod imp {
                         kuku_proto::DiagLevel::Info,
                         "video.virtual_display",
                         &format!(
-                            "extracted offline-bundled Windows Virtual-Display-Driver ({} {})",
-                            VDD_RELEASE_VERSION, spec.arch_slug
+                            "extracted offline-bundled Windows Virtual-Display-Driver ({} {} driver_variant={})",
+                            spec.version, spec.arch_slug, spec.variant_slug
                         ),
                     );
                     stage_dir
@@ -2918,8 +3336,8 @@ mod imp {
                         kuku_proto::DiagLevel::Info,
                         "video.virtual_display",
                         &format!(
-                            "auto-downloading signed Windows Virtual-Display-Driver ({} {})",
-                            VDD_RELEASE_VERSION, spec.arch_slug
+                            "auto-downloading signed Windows Virtual-Display-Driver ({} {} driver_variant={})",
+                            spec.version, spec.arch_slug, spec.variant_slug
                         ),
                     );
                     let zip_bytes = download_verified_vdd_archive(&spec).map_err(|e| {
@@ -2927,7 +3345,8 @@ mod imp {
                             kuku_proto::DiagLevel::Error,
                             "win.vdd",
                             &format!(
-                                "ensure_vdd full_install_fetch_failed elapsed_ms={}: {e}",
+                                "ensure_vdd full_install_fetch_failed driver_variant={} elapsed_ms={}: {e}",
+                                spec.variant_slug,
                                 started_at.elapsed().as_millis()
                             ),
                         );
@@ -2939,7 +3358,8 @@ mod imp {
                                 kuku_proto::DiagLevel::Error,
                                 "win.vdd",
                                 &format!(
-                                    "ensure_vdd full_install_extract_failed elapsed_ms={}: {e}",
+                                    "ensure_vdd full_install_extract_failed driver_variant={} elapsed_ms={}: {e}",
+                                    spec.variant_slug,
                                     started_at.elapsed().as_millis()
                                 ),
                             );
@@ -2952,8 +3372,8 @@ mod imp {
                     kuku_proto::DiagLevel::Info,
                     "video.virtual_display",
                     &format!(
-                        "auto-downloading custom Windows Virtual-Display-Driver ({} {})",
-                        VDD_RELEASE_VERSION, spec.arch_slug
+                        "auto-downloading custom Windows Virtual-Display-Driver ({} {} driver_variant={})",
+                        spec.version, spec.arch_slug, spec.variant_slug
                     ),
                 );
                 let zip_bytes = download_verified_vdd_archive(&spec).map_err(|e| {
@@ -2961,7 +3381,8 @@ mod imp {
                         kuku_proto::DiagLevel::Error,
                         "win.vdd",
                         &format!(
-                            "ensure_vdd custom_fetch_failed elapsed_ms={}: {e}",
+                            "ensure_vdd custom_fetch_failed driver_variant={} elapsed_ms={}: {e}",
+                            spec.variant_slug,
                             started_at.elapsed().as_millis()
                         ),
                     );
@@ -2972,7 +3393,8 @@ mod imp {
                         kuku_proto::DiagLevel::Error,
                         "win.vdd",
                         &format!(
-                            "ensure_vdd custom_extract_failed elapsed_ms={}: {e}",
+                            "ensure_vdd custom_extract_failed driver_variant={} elapsed_ms={}: {e}",
+                            spec.variant_slug,
                             started_at.elapsed().as_millis()
                         ),
                     );
@@ -3165,7 +3587,7 @@ mod imp {
 
     /// Safe SYSTEM-service VDD provision path for verified non-elevated `Program Files` callers:
     /// ignores any caller-supplied user-writable directory and extracts strictly from the
-    /// pinned-SHA-256 archive embedded inside the trusted service binary itself.
+    /// pinned-SHA-256 OS-matched archive embedded inside the trusted service binary itself.
     pub fn handle_service_bundled_vdd_provision(
         width: u32,
         height: u32,
@@ -3173,11 +3595,13 @@ mod imp {
         desired_count: u32,
     ) -> Result<(), String> {
         let arch = detect_windows_native_driver_arch();
-        let spec = vdd_archive_spec(arch);
+        let variant = current_target_vdd_variant();
+        let spec = vdd_archive_spec_for_variant(arch, variant);
         let stage_dir = PathBuf::from(KUKU_VDD_ROOT_DIR)
             .join("service_stage")
+            .join(spec.variant_slug)
             .join(spec.arch_slug);
-        let bundled = bundled_vdd_archive_bytes(arch);
+        let bundled = bundled_vdd_archive_bytes_for_variant(arch, variant);
         extract_vdd_driver_zip_verified(bundled, Some(spec.sha256_hex), &stage_dir)?;
         apply_extracted_vdd_install_elevated(&stage_dir, width, height, refresh_rate, desired_count)
     }
@@ -3377,17 +3801,22 @@ mod tests {
         }
 
         assert!(!should_enable_d3d12_swapchain_for_build(17_763));
-        assert!(should_enable_d3d12_swapchain_for_build(19_041));
+        assert!(!should_enable_d3d12_swapchain_for_build(19_041));
+        assert!(!should_enable_d3d12_swapchain_for_build(19_044));
+        assert!(!should_enable_d3d12_swapchain_for_build(19_045));
+        assert!(should_enable_d3d12_swapchain_for_build(22_000));
         assert!(should_enable_d3d12_swapchain_for_build(22_631));
+        assert!(should_enable_d3d12_swapchain_for_build(26_100));
         assert!(should_enable_d3d12_swapchain_for_build(0));
         let legacy_xml = render_vdd_settings_xml_with_swapchain(
             1,
             &[],
             None,
-            should_enable_d3d12_swapchain_for_build(17_763),
+            should_enable_d3d12_swapchain_for_build(19_044),
         );
         assert!(legacy_xml.contains("<friendlyname>default</friendlyname>"));
         assert!(legacy_xml.contains("<D3D12SwapChain>false</D3D12SwapChain>"));
+        assert!(legacy_xml.contains("<options>"));
 
         // Duplicate mode injection (custom or built-in preset like 2160x1440) should be a no-op (`None`)
         assert!(inject_custom_mode_into_existing_vdd_xml(&xml, 2360, 1640, 120).is_none());
@@ -3447,21 +3876,137 @@ mod tests {
 
     #[test]
     fn bundled_vdd_archives_match_pinned_sha256_and_extract_cleanly() {
-        for arch in [WindowsDriverArch::X64, WindowsDriverArch::Arm64] {
-            let spec = vdd_archive_spec(arch);
-            let bytes = bundled_vdd_archive_bytes(arch);
-            let dir = std::env::temp_dir().join(format!(
-                "kuku-bundled-vdd-{}-{}",
-                spec.arch_slug,
-                uuid::Uuid::new_v4()
-            ));
-            extract_vdd_driver_zip_verified(bytes, Some(spec.sha256_hex), &dir)
-                .expect("bundled MttVDD archive must pass SHA-256 and ZIP extraction");
-            assert!(dir.join("MttVDD.inf").is_file());
-            assert!(dir.join("MttVDD.cat").is_file());
-            assert!(dir.join("MttVDD.dll").is_file());
-            let _ = std::fs::remove_dir_all(&dir);
+        for variant in [
+            VddDriverVariant::Win10Legacy2412,
+            VddDriverVariant::Win11IddCx111,
+        ] {
+            for arch in [WindowsDriverArch::X64, WindowsDriverArch::Arm64] {
+                let spec = vdd_archive_spec_for_variant(arch, variant);
+                let bytes = bundled_vdd_archive_bytes_for_variant(arch, variant);
+                let dir = std::env::temp_dir().join(format!(
+                    "kuku-bundled-vdd-{}-{}-{}",
+                    spec.variant_slug,
+                    spec.arch_slug,
+                    uuid::Uuid::new_v4()
+                ));
+                extract_vdd_driver_zip_verified(bytes, Some(spec.sha256_hex), &dir)
+                    .expect("bundled MttVDD archive must pass SHA-256 and ZIP extraction");
+                assert!(dir.join("MttVDD.inf").is_file());
+                assert!(dir.join("MttVDD.cat").is_file());
+                assert!(dir.join("MttVDD.dll").is_file());
+                assert!(find_vdd_file_case_insensitive(&dir, "mttvdd.cat").is_some());
+                assert!(find_vdd_file_case_insensitive(&dir, "MttVDD.inf").is_some());
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
+    }
+
+    #[test]
+    fn win10_dual_driver_variant_selection_downgrade_and_case_insensitive_lookup() {
+        // Variant selection across Win10 / Win11 / unknown builds
+        for b in [17_763, 19_041, 19_044, 19_045] {
+            assert_eq!(
+                select_vdd_driver_variant_for_build(b),
+                VddDriverVariant::Win10Legacy2412
+            );
+            assert!(!should_enable_d3d12_swapchain_for_build(b));
+        }
+        for b in [0, 22_000, 22_631, 26_100] {
+            assert_eq!(
+                select_vdd_driver_variant_for_build(b),
+                VddDriverVariant::Win11IddCx111
+            );
+            assert!(should_enable_d3d12_swapchain_for_build(b));
+        }
+        assert_eq!(VddDriverVariant::Win10Legacy2412.slug(), "win10_24.12.24");
+        assert_eq!(VddDriverVariant::Win11IddCx111.slug(), "win11_26.12.3");
+
+        // Downgrade decision logic on Win10 vs Win11
+        assert!(should_force_vdd_variant_reinstall(
+            VddDriverVariant::Win10Legacy2412,
+            Some(""),
+            Some("26.12.3"),
+            0,
+        ));
+        assert!(should_force_vdd_variant_reinstall(
+            VddDriverVariant::Win10Legacy2412,
+            Some("win11_26.12.3"),
+            Some("26.12.3"),
+            1,
+        ));
+        assert!(should_force_vdd_variant_reinstall(
+            VddDriverVariant::Win10Legacy2412,
+            None,
+            None,
+            0,
+        ));
+        // Working external MttVDD on Win10 must not be clobbered
+        assert!(!should_force_vdd_variant_reinstall(
+            VddDriverVariant::Win10Legacy2412,
+            None,
+            None,
+            1,
+        ));
+        // Already downgraded to Win10 24.12.24 -> no infinite loop even if 0 adapters
+        assert!(!should_force_vdd_variant_reinstall(
+            VddDriverVariant::Win10Legacy2412,
+            Some("win10_24.12.24"),
+            Some("24.12.24"),
+            0,
+        ));
+        // Never force downgrade on Win11
+        assert!(!should_force_vdd_variant_reinstall(
+            VddDriverVariant::Win11IddCx111,
+            Some(""),
+            Some("26.12.3"),
+            0,
+        ));
+
+        // Locale-independent pnputil parser (English + Chinese Windows output)
+        let pnputil_mixed = "\
+Microsoft PnP Utility\r\n\
+\r\n\
+Published Name:     oem12.inf\r\n\
+Original Name:      mttvdd.inf\r\n\
+Provider Name:      Virtual Drivers\r\n\
+Class Name:         Display\r\n\
+Driver Version:     12/03/2026 26.12.3.103\r\n\
+\r\n\
+发布名称:           oem19.inf\r\n\
+原始名称:           MttVDD.inf\r\n\
+提供程序名称:       Virtual Drivers\r\n\
+类名:               Display\r\n\
+驱动程序版本:       12/24/2024 11.30.4.434\r\n\
+\r\n\
+发布名称:           oem23.inf\r\n\
+原始名称:           mttvdd.inf\r\n\
+驱动程序版本:       01/05/2026 26.1.0.5\r\n\
+\r\n\
+Published Name:     oem7.inf\r\n\
+Original Name:      nv_dispi.inf\r\n\
+Driver Version:     11/01/2025 32.0.15.6603\r\n";
+        assert_eq!(
+            parse_incompatible_mttvdd_oem_infs_from_pnputil_output(pnputil_mixed),
+            vec!["oem12.inf".to_owned(), "oem23.inf".to_owned()]
+        );
+
+        // Case-insensitive lookup for lowercase `mttvdd.cat` on disk
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-vdd-case-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mttvdd.cat"), b"cat").unwrap();
+        std::fs::write(dir.join("MttVDD.inf"), b"inf").unwrap();
+        let found_cat = find_vdd_file_case_insensitive(&dir, "MttVDD.cat")
+            .expect("must find lowercase mttvdd.cat");
+        assert_eq!(
+            found_cat.file_name().and_then(|n| n.to_str()).unwrap().to_ascii_lowercase(),
+            "mttvdd.cat"
+        );
+        assert!(find_vdd_file_case_insensitive(&dir, "MttVDD.inf").is_some());
+        assert!(find_vdd_file_case_insensitive(&dir, "MttVDD.dll").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

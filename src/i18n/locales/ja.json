@@ -597,7 +597,9 @@
     "fbRemoteHostDisabledErr": "このホストでは診断ログのエクスポートが無効です。ホストのセキュリティセンターで有効にしてください。",
     "fbRemoteHostUnsupportedErr": "このホストのバージョンはリモート診断ログ取得に未対応です。更新してからお試しください。",
     "fbRemoteHostFetchFailedErr": "リモートホストの診断ログ取得に失敗しました: {err}",
-    "fbDuplicateAlreadySubmittedToast": "フィードバックはすでに送信されています。履歴を開いています。"
+    "fbDuplicateAlreadySubmittedToast": "フィードバックはすでに送信されています。履歴を開いています。",
+    "ssoBrowserLoginBtn": "システムブラウザでログイン",
+    "turnstileFallbackBrowserLoginBtn": "システムブラウザでログイン"
   },
   "hosts": {
     "sectionTitle": "デバイスメッシュ",
@@ -1355,7 +1357,12 @@
     "winKeyHookBlockedDismiss": "通知を閉じる",
     "resOrientationLandscape": "横向き",
     "resOrientationPortrait": "縦向き",
-    "hostOtaCompletedToast": "ホストが v{version} に更新されました"
+    "hostOtaCompletedToast": "ホストが v{version} に更新されました",
+    "proViewOnlyShort": "閲覧のみ",
+    "proControllingShort": "操作中",
+    "proViewOnlySwitchToControlTitle": "現在は閲覧のみモードです。クリックして操作モードに切り替えます",
+    "proControllingSwitchToViewOnlyTitle": "現在は操作モードです。クリックして閲覧のみモードに切り替えます",
+    "errVirtualDisplayWin10AdapterInitFailed": "Windows 10 仮想ディスプレイの初期化に失敗しました：互換ドライバを自動適用しましたが、システムに仮想出力が表示されませんでした。Windows Update や GPU ドライバの更新、再起動後に再試行してください。"
   },
   "drawer": {
     "targetDeviceLabel": "対象デバイス / VM",
@@ -3327,7 +3334,9 @@
     "postEncCodeHint": "パスフレーズ設定後にコピーしてください。他端末で同じパスフレーズで復号できます。",
     "copyEncryptedEnc1Btn": "暗号化コードコピー (kuku-relay://enc1/...)",
     "addAnotherBtn": "続けて追加",
-    "doneBtn": "完了"
+    "doneBtn": "完了",
+    "reverseProxyTlsToggle": "Nginx / Traefik / Caddy 443 リバースプロキシ TLS 経由（wss:// ドメイン）",
+    "reverseProxyHint": "リバースプロキシの 443（TLS）を WebSocket ヘッダー（Upgrade / Connection）付きで 127.0.0.1:{port} に転送してください。内部の平文ポートを公開する必要はありません。"
   },
   "relaySync": {
     "importCodeBtn": "コード読込",

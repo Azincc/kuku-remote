@@ -596,7 +596,9 @@
     "fbRemoteHostDisabledErr": "该被控端未开启「允许主控端导出诊断日志」，请在被控端安全中心开启后重试。",
     "fbRemoteHostUnsupportedErr": "该被控端版本暂不支持远程拉取诊断日志，请先升级被控端。",
     "fbRemoteHostFetchFailedErr": "拉取被控端诊断日志失败：{err}",
-    "fbDuplicateAlreadySubmittedToast": "您的反馈已提交成功，正在为您打开反馈记录。"
+    "fbDuplicateAlreadySubmittedToast": "您的反馈已提交成功，正在为您打开反馈记录。",
+    "ssoBrowserLoginBtn": "使用系统浏览器登录",
+    "turnstileFallbackBrowserLoginBtn": "改用系统浏览器登录"
   },
   "hosts": {
     "sectionTitle": "设备网格",
@@ -1354,7 +1356,12 @@
     "winKeyHookBlockedDismiss": "关闭提示",
     "resOrientationLandscape": "横屏",
     "resOrientationPortrait": "竖屏",
-    "hostOtaCompletedToast": "被控端已升级至 v{version}"
+    "hostOtaCompletedToast": "被控端已升级至 v{version}",
+    "proViewOnlyShort": "仅观看",
+    "proControllingShort": "操控中",
+    "proViewOnlySwitchToControlTitle": "当前为仅观看模式，点击切换为操控模式",
+    "proControllingSwitchToViewOnlyTitle": "当前为操控模式，点击切换为仅观看模式",
+    "errVirtualDisplayWin10AdapterInitFailed": "Windows 10 虚拟显示器初始化失败：已自动尝试兼容驱动，但系统未暴露可用显示输出。请检查 Windows 更新、更新显卡驱动或重启系统后重试。"
   },
   "drawer": {
     "targetDeviceLabel": "目标设备 / 虚拟机",
@@ -3326,7 +3333,9 @@
     "postEncCodeHint": "输入自定义保护口令后复制，接收设备必须输入相同口令才能解密节点地址与访问密钥。",
     "copyEncryptedEnc1Btn": "复制加密导入编码 (kuku-relay://enc1/...)",
     "addAnotherBtn": "继续添加",
-    "doneBtn": "完成"
+    "doneBtn": "完成",
+    "reverseProxyTlsToggle": "通过 Nginx / Traefik / Caddy 443 反代 TLS（使用 wss:// 域名）",
+    "reverseProxyHint": "在反向代理中将域名 443（TLS）转发至 127.0.0.1:{port} 并启用 WebSocket（Upgrade / Connection），无需直接暴露内部明文端口。"
   },
   "relaySync": {
     "importCodeBtn": "导入编码",

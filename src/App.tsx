@@ -110,6 +110,7 @@ import { loadCorePeripheralPreferences } from "./utils/corePeripheralPreferences
 import { MfaLoginChallengeDialog } from "./components/TotpTwoFactorPanel";
 import {
   type ActiveVideoCodecKind,
+  computeNextHardwareDecodeCapHeight,
   type DualYuv444Planes,
   HardwareH264StreamDecoder,
   type H264CodecSupport,
@@ -363,7 +364,9 @@ import {
 } from "./components/QrLoginAndScanModals";
 import {
   ControlCenterSsoSection,
+  type ControlCenterSsoSectionHandle,
 } from "./components/ControlCenterSsoSection";
+import { resolveScaleModeWithActiveFitWindow } from "./utils/fitWindowGuard";
 import { EmailOtpCaptchaField } from "./components/EmailOtpCaptchaField";
 import {
   TurnstileEmbedWidget,
@@ -1281,6 +1284,7 @@ export default function App() {
   const [authEmailCodeInput, setAuthEmailCodeInput] = useState("");
   const [turnstileToken, setTurnstileToken] = useState("");
   const turnstileWidgetRef = useRef<TurnstileEmbedWidgetHandle | null>(null);
+  const controlCenterSsoRef = useRef<ControlCenterSsoSectionHandle | null>(null);
   const [privateCloud, setPrivateCloud] = useState<PrivateCloudStatusView | null>(null);
   const [peerIdInput, setPeerIdInput] = useState("");
   const [currentPwdInput, setCurrentPwdInput] = useState("");
@@ -1575,6 +1579,9 @@ export default function App() {
   }));
   const stageViewportStateRef = useRef<StageViewportState>(stageViewportState);
   stageViewportStateRef.current = stageViewportState;
+  const [fitWindowMap, setFitWindowMap] = useState<Record<string, boolean>>({});
+  const fitWindowMapRef = useRef<Record<string, boolean>>(fitWindowMap);
+  fitWindowMapRef.current = fitWindowMap;
   const lastZoomKeyframeReqAtRef = useRef<number>(0);
   const stageMetricsRef = useRef<StageViewportMetrics | null>(null);
   const minimapCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -2439,6 +2446,7 @@ export default function App() {
   const hevcRuntimeFailedRef = useRef<boolean>(false);
   const av1RuntimeFailedRef = useRef<boolean>(false);
   const vp9RuntimeFailedRef = useRef<boolean>(false);
+  const hwDecodeMaxHeightCapRef = useRef<Record<string, number>>({});
   const activePointersRef = useRef<
     Map<number, { slot: number; trackingId: number; x: number; y: number }>
   >(new Map());
@@ -2515,10 +2523,16 @@ export default function App() {
   pinPromptRef.current = pinPrompt;
   const [keyboardInsetPx, setKeyboardInsetPx] = useState(0);
   const [softKeyboardVisible, setSoftKeyboardVisible] = useState(false);
-  const [streamStats, setStreamStats] = useState<{ fps: number; w: number; h: number }>({
+  const [streamStats, setStreamStats] = useState<{
+    fps: number;
+    w: number;
+    h: number;
+    sessionKey?: string;
+  }>({
     fps: 0,
     w: 0,
     h: 0,
+    sessionKey: "",
   });
   const [hostCursorHidden, setHostCursorHidden] = useState(false);
   const [blackoutCursorUncloaked, setBlackoutCursorUncloaked] = useState(false);
@@ -7412,6 +7426,10 @@ export default function App() {
     isRelay: activeHostIsRelay,
     isSelfHostedRelay: activeHostIsSelfHostedRelay,
     isLan: Boolean(activeHost?.is_lan),
+    isMobile: isNativeMobilePlatform(),
+    hwDecodeMaxHeightCapPx: activeHostId
+      ? (hwDecodeMaxHeightCapRef.current[activeHostId] ?? null)
+      : null,
     dataSaver,
     viewerPhysicalShortPx: viewerPhysScreen.shortPx,
     viewerPhysicalLongPx: viewerPhysScreen.longPx,
@@ -7427,6 +7445,10 @@ export default function App() {
     isRelay: activeHostIsRelay,
     isSelfHostedRelay: activeHostIsSelfHostedRelay,
     isLan: Boolean(activeHost?.is_lan),
+    isMobile: isNativeMobilePlatform(),
+    hwDecodeMaxHeightCapPx: activeHostId
+      ? (hwDecodeMaxHeightCapRef.current[activeHostId] ?? null)
+      : null,
     dataSaver,
     viewerPhysicalShortPx: viewerPhysScreen.shortPx,
     viewerPhysicalLongPx: viewerPhysScreen.longPx,
@@ -9535,6 +9557,9 @@ export default function App() {
                       isRelay: isRelayReconnect,
                       isSelfHostedRelay: isSelfHostedRelayReconnect,
                       isLan: Boolean(reconnectedView.is_lan),
+                      isMobile: isNativeMobilePlatform(),
+                      hwDecodeMaxHeightCapPx:
+                        hwDecodeMaxHeightCapRef.current[reconnectedView.host_id] ?? null,
                       dataSaver: qCfg.dataSaver,
                       targetWidthPx: nextTarget.resolution[0] || 0,
                       targetHeightPx: nextTarget.resolution[1] || 0,
@@ -12067,9 +12092,16 @@ export default function App() {
   }, [activeHostId, activeHostConnected, desktopUnlockStage]);
 
   const unlockChecked = useRef(new Set<string>());
+  const unlockRetryTimerRef = useRef<number | null>(null);
   const [unlockFrame, setUnlockFrame] = useState<{ host: string; target: string } | null>(null);
   const unlockPreference = activeHostId ? autoUnlockMap[activeHostId] : undefined;
   useEffect(() => {
+    const clearUnlockRetryTimer = () => {
+      if (unlockRetryTimerRef.current !== null) {
+        window.clearTimeout(unlockRetryTimerRef.current);
+        unlockRetryTimerRef.current = null;
+      }
+    };
     if (!activeHostId || !activeTargetId || !activeHostConnected || !desktopUnlockStage ||
         !stageContextActive || unlockFrame?.host !== activeHostId || unlockFrame.target !== activeTargetId ||
         unlockChecked.current.has(activeHostId)) return;
@@ -12094,16 +12126,62 @@ export default function App() {
     if (viewOnlyMode || !windowDocVisible || miniPipOpen || inSystemPip ||
         !effectiveUnlockPref?.enabled || !effectiveUnlockPref.hostKey) return;
     let cancelled = false;
-    const cancel = () => { cancelled = true; };
+    const cancel = () => {
+      cancelled = true;
+      clearUnlockRetryTimer();
+    };
     const current = () => !cancelled && document.visibilityState === "visible" &&
       activeHostIdRef.current === activeHostId && activeTargetIdRef.current === activeTargetId &&
       !viewOnlyModeRef.current && !manualDisconnectIdsRef.current.has(activeHostId);
     window.addEventListener("pointerdown", cancel, true);
     window.addEventListener("keydown", cancel, true);
     document.addEventListener("visibilitychange", cancel);
-    void unlockOnFirstFrame(
-      activeHostId, activeTargetId, effectiveUnlockPref, current, remoteApi.desktopUnlock
-    ).catch(() => { /* No retry, text fallback or logging of the credential. */ });
+    const runUnlockAttempt = async (allowRetry: boolean): Promise<void> => {
+      let probeCalled = false;
+      let submitSucceeded = false;
+      let errored = false;
+      const wrappedSubmit = async (
+        host: string,
+        target: string,
+        key: string,
+        password: string | null
+      ): Promise<boolean> => {
+        try {
+          const ok = await remoteApi.desktopUnlock(host, target, key, password);
+          if (password === null) {
+            probeCalled = true;
+          } else if (ok) {
+            submitSucceeded = true;
+          }
+          return ok;
+        } catch {
+          errored = true;
+          return false;
+        }
+      };
+      await unlockOnFirstFrame(
+        activeHostId,
+        activeTargetId,
+        effectiveUnlockPref,
+        current,
+        wrappedSubmit
+      );
+      // Issue #111: Windows lockscreen clock cover may still be waking on frame 0;
+      // allow at most 1 delayed retry per connection if probe/unlock did not succeed.
+      if (allowRetry && !errored && !submitSucceeded && probeCalled && current()) {
+        clearUnlockRetryTimer();
+        unlockRetryTimerRef.current = window.setTimeout(() => {
+          unlockRetryTimerRef.current = null;
+          if (!current()) return;
+          void runUnlockAttempt(false).catch(() => {
+            /* No further retry, text fallback or logging of the credential. */
+          });
+        }, 1800);
+      }
+    };
+    void runUnlockAttempt(true).catch(() => {
+      /* No retry, text fallback or logging of the credential. */
+    });
     return () => {
       cancel();
       window.removeEventListener("pointerdown", cancel, true);
@@ -12149,6 +12227,9 @@ export default function App() {
     hevcRuntimeFailedRef.current = false;
     av1RuntimeFailedRef.current = false;
     vp9RuntimeFailedRef.current = false;
+    if (activeHostId) {
+      delete hwDecodeMaxHeightCapRef.current[activeHostId];
+    }
     setLiveSpeedKbps(0);
     setRemoteCursorCss("default");
     if (virtualCursorDomRef.current) {
@@ -12158,6 +12239,12 @@ export default function App() {
       setSessionTrafficBytes(remoteApi.getSessionTrafficBytes(activeHostId));
     }
   }, [activeHostId]);
+
+  useEffect(() => {
+    if (!activeHostConnected && activeHostId) {
+      delete hwDecodeMaxHeightCapRef.current[activeHostId];
+    }
+  }, [activeHostConnected, activeHostId]);
 
   useEffect(() => {
     lastDesktopPosRef.current = { x: 32768, y: 32768 };
@@ -12570,8 +12657,14 @@ export default function App() {
         virtualCursorDomRef.current.style.transform = "scale(1)";
       }
       const savedDisplayPrefs = resolveInitialStageDisplayPrefs(activeHostId);
+      const effectiveScaleMode = resolveScaleModeWithActiveFitWindow(
+        savedDisplayPrefs.scaleMode,
+        fitWindowMapRef.current,
+        activeHostId,
+        activeTargetId
+      );
       const nextViewportState: StageViewportState = {
-        scaleMode: savedDisplayPrefs.scaleMode,
+        scaleMode: effectiveScaleMode,
         customPhysicalScale: savedDisplayPrefs.customPhysicalScale,
         panOffset: { x: 0, y: 0 },
       };
@@ -12597,8 +12690,8 @@ export default function App() {
         };
         const savedForce1To1 =
           !isMobileClient() &&
-          (savedDisplayPrefs.scaleMode === "actual_1_1" ||
-            (savedDisplayPrefs.scaleMode === "custom" &&
+          (effectiveScaleMode === "actual_1_1" ||
+            (effectiveScaleMode === "custom" &&
               savedDisplayPrefs.customPhysicalScale >= 0.75));
         const curTransport =
           liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind;
@@ -12607,6 +12700,8 @@ export default function App() {
           forceNative1To1: savedForce1To1,
           isRelay: isRelayTransportKind(curTransport),
           isSelfHostedRelay: curTransport === "self_hosted_relay",
+          isMobile: isNativeMobilePlatform(),
+          hwDecodeMaxHeightCapPx: null,
           dataSaver: savedDisplayPrefs.dataSaver,
           minAutoShortPx: 0,
           stageViewportShortPx: 0,
@@ -12637,11 +12732,11 @@ export default function App() {
       setStreamStale(false);
       if (cachedTabSnapshot) {
         streamDimsRef.current = { w: cachedTabSnapshot.w, h: cachedTabSnapshot.h };
-        setStreamStats({ fps: 0, w: cachedTabSnapshot.w, h: cachedTabSnapshot.h });
+        setStreamStats({ fps: 0, w: cachedTabSnapshot.w, h: cachedTabSnapshot.h, sessionKey: "" });
         setHasFirstFrame(true);
       } else {
         setHasFirstFrame(false);
-        setStreamStats({ fps: 0, w: 0, h: 0 });
+        setStreamStats({ fps: 0, w: 0, h: 0, sessionKey: "" });
       }
     } else if (!activeHostConnected) {
       lastAppliedStreamQualityRef.current = null;
@@ -13086,19 +13181,30 @@ export default function App() {
           lastAndroidFrameOrientationRef.current = null;
         }
       }
+      const sampleSessionKey =
+        activeHostId && activeTargetObjRef.current?.id
+          ? `${activeHostId}::${activeTargetObjRef.current.id}`
+          : "";
       const now = performance.now();
       const elapsed = now - windowStart;
       if (elapsed >= 1000) {
         const nextFps = Math.round((delivered * 1000) / elapsed);
         setStreamStats((prev) =>
-          prev.fps === nextFps && prev.w === w && prev.h === h
+          prev.fps === nextFps &&
+          prev.w === w &&
+          prev.h === h &&
+          prev.sessionKey === sampleSessionKey
             ? prev
-            : { fps: nextFps, w, h }
+            : { fps: nextFps, w, h, sessionKey: sampleSessionKey }
         );
         delivered = 0;
         windowStart = now;
       } else if (w > 0 && h > 0) {
-        setStreamStats((prev) => (prev.w === w && prev.h === h ? prev : { ...prev, w, h }));
+        setStreamStats((prev) =>
+          prev.w === w && prev.h === h && prev.sessionKey === sampleSessionKey
+            ? prev
+            : { ...prev, w, h, sessionKey: sampleSessionKey }
+        );
       }
     };
 
@@ -13484,6 +13590,103 @@ export default function App() {
             onCodecFallback: (failedCodec) => {
               resubscribeAfterCodecFallback(failedCodec);
             },
+            onHardwareDecodeCapExceeded: ({ width, height, codec, streak }) => {
+              if (cancelled) return;
+              const curHostId = activeHostIdRef.current;
+              const curTid = activeTargetIdRef.current;
+              if (!curHostId || curHostId !== activeHostId || !curTid) return;
+              const prevCap = hwDecodeMaxHeightCapRef.current[curHostId] ?? null;
+              const nextCap = computeNextHardwareDecodeCapHeight(height, prevCap);
+              if (nextCap == null || nextCap === prevCap) return;
+              hwDecodeMaxHeightCapRef.current[curHostId] = nextCap;
+              latestQualityWireOptionsRef.current = {
+                ...latestQualityWireOptionsRef.current,
+                hwDecodeMaxHeightCapPx: nextCap,
+              };
+              logDiag(
+                "warn",
+                "video.decoder",
+                `hardware decode cap exceeded (${width}x${height} codec=${codec} streak=${streak}); stepping down host maxHeightPx ${prevCap ?? "native"} -> ${nextCap}`
+              );
+              const qCfg = latestQualityConfigRef.current;
+              const curHostObj = activeHostObjRef.current;
+              const curTransport = liveTransportKindRef.current ?? curHostObj?.transport_kind;
+              const isDynFps = qCfg.userStreamFps == null;
+              const rawFps = Math.max(
+                15,
+                qCfg.targetStreamFps ||
+                  targetStreamFpsRef.current ||
+                  activeTargetRefreshRef.current ||
+                  60
+              );
+              const reqFps = resolveRequestedStreamFps({
+                rawDesiredFps: rawFps,
+                autoFpsActive: isDynFps,
+                dataSaver: qCfg.dataSaver,
+                transportKind: curTransport,
+                rttMs: curHostObj?.rtt_ms,
+              });
+              const { wirePreset, maxHeightPx } = resolveStreamQualityWireWithYuv444(
+                qCfg.qualityPreset,
+                {
+                  ...latestQualityWireOptionsRef.current,
+                  isRelay: isRelayTransportKind(curTransport),
+                  isSelfHostedRelay: curTransport === "self_hosted_relay",
+                  isLan: Boolean(curHostObj?.is_lan),
+                  isMobile: isNativeMobilePlatform(),
+                  hwDecodeMaxHeightCapPx: nextCap,
+                  dataSaver: qCfg.dataSaver,
+                  yuv444: qCfg.preferYuv444,
+                }
+              );
+              const effectiveMaxHeightPx =
+                maxHeightPx !== null ? Math.min(maxHeightPx, nextCap) : nextCap;
+              const customBitrateKbps =
+                qCfg.customBitrateMbps != null ? Math.round(qCfg.customBitrateMbps * 1000) : null;
+              const effectivePreferredCodec = resolveEffectiveWirePreferredCodec(
+                preferredCodecRef.current,
+                videoDecoderModeRef.current
+              );
+              const capQualitySig = buildStreamQualitySignature(
+                wirePreset,
+                reqFps,
+                effectiveMaxHeightPx,
+                customBitrateKbps,
+                isDynFps,
+                qCfg.preferYuv444,
+                qCfg.dataSaver,
+                effectivePreferredCodec
+              );
+              lastAppliedStreamQualityRef.current = {
+                hostId: curHostId,
+                sig: capQualitySig,
+              };
+              void setRemoteStreamQualityWithYuv444(
+                curHostId,
+                curTid,
+                wirePreset,
+                reqFps,
+                effectiveMaxHeightPx,
+                customBitrateKbps,
+                isDynFps,
+                qCfg.preferYuv444,
+                qCfg.dataSaver,
+                effectivePreferredCodec
+              )
+                .then(() => {
+                  if (!cancelled) {
+                    void remoteApi.requestRemoteKeyframe(curHostId).catch(() => {});
+                  }
+                })
+                .catch(() => {
+                  if (
+                    lastAppliedStreamQualityRef.current?.hostId === curHostId &&
+                    lastAppliedStreamQualityRef.current.sig === capQualitySig
+                  ) {
+                    lastAppliedStreamQualityRef.current = null;
+                  }
+                });
+            },
           }
         );
         const decoderWithYuv444 = h264Decoder as HardwareH264StreamDecoder & {
@@ -13625,6 +13828,8 @@ export default function App() {
               isRelay: isRelayLatest,
               isSelfHostedRelay: isSelfHostedRelayLatest,
               isLan: Boolean(curHostObj?.is_lan),
+              isMobile: isNativeMobilePlatform(),
+              hwDecodeMaxHeightCapPx: hwDecodeMaxHeightCapRef.current[activeHostId] ?? null,
               dataSaver: latestQ.dataSaver,
               yuv444: latestQ.preferYuv444,
             }
@@ -14652,6 +14857,8 @@ export default function App() {
                       isRelay: isRelayTransportKind(curStallTransport),
                       isSelfHostedRelay: curStallTransport === "self_hosted_relay",
                       isLan: Boolean(activeHostObjRef.current?.is_lan),
+                      isMobile: isNativeMobilePlatform(),
+                      hwDecodeMaxHeightCapPx: hwDecodeMaxHeightCapRef.current[activeHostId] ?? null,
                       dataSaver: qCfg.dataSaver,
                       yuv444: qCfg.preferYuv444,
                     }
@@ -14795,6 +15002,8 @@ export default function App() {
                 isRelay: isRelayTransportKind(curResumeTransport),
                 isSelfHostedRelay: curResumeTransport === "self_hosted_relay",
                 isLan: Boolean(activeHostObjRef.current?.is_lan),
+                isMobile: isNativeMobilePlatform(),
+                hwDecodeMaxHeightCapPx: hwDecodeMaxHeightCapRef.current[activeHostId] ?? null,
                 dataSaver: qCfg.dataSaver,
                 yuv444: qCfg.preferYuv444,
               }
@@ -17743,6 +17952,8 @@ export default function App() {
       isRelay: activeHostIsRelay,
       isSelfHostedRelay: activeHostIsSelfHostedRelay,
       isLan: Boolean(activeHostObjRef.current?.is_lan),
+      isMobile: isNativeMobilePlatform(),
+      hwDecodeMaxHeightCapPx: hwDecodeMaxHeightCapRef.current[activeHostId] ?? null,
       dataSaver,
       viewerPhysicalShortPx: viewerPhysScreen.shortPx,
       viewerPhysicalLongPx: viewerPhysScreen.longPx,
@@ -18093,7 +18304,7 @@ export default function App() {
           const nextSnap = nextRunnable ? getTabSnapshot(host.host_id, target.id) : null;
           if (nextSnap) {
             streamDimsRef.current = { w: nextSnap.w, h: nextSnap.h };
-            setStreamStats({ fps: 0, w: nextSnap.w, h: nextSnap.h });
+            setStreamStats({ fps: 0, w: nextSnap.w, h: nextSnap.h, sessionKey: "" });
             setStreamStale(false);
             setHasFirstFrame(true);
             activeRendererRef.current?.renderSnapshot(
@@ -18104,6 +18315,7 @@ export default function App() {
             );
           } else {
             streamDimsRef.current = { w: 0, h: 0 };
+            setStreamStats({ fps: 0, w: 0, h: 0, sessionKey: "" });
             setHasFirstFrame(false);
           }
         }
@@ -18429,6 +18641,8 @@ export default function App() {
         isRelay: isRelayPath,
         isSelfHostedRelay: isSelfHostedRelayPath,
         isLan: Boolean(activeHost.is_lan),
+        isMobile: isNativeMobilePlatform(),
+        hwDecodeMaxHeightCapPx: hwDecodeMaxHeightCapRef.current[activeHost.host_id] ?? null,
         dataSaver: resolvedDataSaver,
         yuv444: resolvedYuv444,
       });
@@ -18769,6 +18983,8 @@ export default function App() {
         isRelay: isRelayPath,
         isSelfHostedRelay: isSelfHostedRelayPath,
         isLan: Boolean(activeHost.is_lan),
+        isMobile: isNativeMobilePlatform(),
+        hwDecodeMaxHeightCapPx: hwDecodeMaxHeightCapRef.current[activeHost.host_id] ?? null,
         dataSaver,
         yuv444: preferYuv444,
       });
@@ -20435,6 +20651,11 @@ export default function App() {
         Boolean(blackoutActiveByHostRef.current[hostId]) ||
         (hostId === selectedHostIdRef.current && blackoutEnabled);
       blackoutActiveByHostRef.current[hostId] = false;
+      delete hwDecodeMaxHeightCapRef.current[hostId];
+      if (hostId === activeHostIdRef.current && unlockRetryTimerRef.current !== null) {
+        window.clearTimeout(unlockRetryTimerRef.current);
+        unlockRetryTimerRef.current = null;
+      }
       unlockChecked.current.delete(hostId);
       setUnlockFrame((frame) => frame?.host === hostId ? null : frame);
       delete blackoutAutoAppliedKeyRef.current[hostId];
@@ -20581,7 +20802,7 @@ export default function App() {
             : null;
           if (nextSnap) {
             streamDimsRef.current = { w: nextSnap.w, h: nextSnap.h };
-            setStreamStats({ fps: 0, w: nextSnap.w, h: nextSnap.h });
+            setStreamStats({ fps: 0, w: nextSnap.w, h: nextSnap.h, sessionKey: "" });
             setStreamStale(false);
             setHasFirstFrame(true);
             activeRendererRef.current?.renderSnapshot(
@@ -20592,16 +20813,23 @@ export default function App() {
             );
           } else {
             streamDimsRef.current = { w: 0, h: 0 };
+            setStreamStats({ fps: 0, w: 0, h: 0, sessionKey: "" });
             setHasFirstFrame(false);
           }
           setSessionTrafficBytes(remoteApi.getSessionTrafficBytes(activeEntry.hostId));
           setCssRotated90(0);
           setStageReconnectStatus(null);
           const hostDisplayPrefs = resolveInitialStageDisplayPrefs(activeEntry.hostId);
+          const effectiveScaleMode = resolveScaleModeWithActiveFitWindow(
+            hostDisplayPrefs.scaleMode,
+            fitWindowMapRef.current,
+            activeEntry.hostId,
+            activeEntry.targetId
+          );
           setStageViewportState((prev) => {
             const nextState: StageViewportState = {
               ...prev,
-              scaleMode: hostDisplayPrefs.scaleMode,
+              scaleMode: effectiveScaleMode,
               customPhysicalScale: hostDisplayPrefs.customPhysicalScale,
               panOffset: { x: 0, y: 0 },
             };
@@ -20694,6 +20922,11 @@ export default function App() {
           const wasBlackoutActive =
             Boolean(blackoutActiveByHostRef.current[entry.hostId]) || blackoutEnabled;
           blackoutActiveByHostRef.current[entry.hostId] = false;
+          delete hwDecodeMaxHeightCapRef.current[entry.hostId];
+          if (entry.hostId === activeHostIdRef.current && unlockRetryTimerRef.current !== null) {
+            window.clearTimeout(unlockRetryTimerRef.current);
+            unlockRetryTimerRef.current = null;
+          }
           unlockChecked.current.delete(entry.hostId);
           setUnlockFrame((frame) => frame?.host === entry.hostId ? null : frame);
           delete blackoutAutoAppliedKeyRef.current[entry.hostId];
@@ -22745,6 +22978,8 @@ export default function App() {
       activeHost={activeHost}
       activeTarget={activeTarget}
       streamStats={streamStats}
+      fitWindowMap={fitWindowMap}
+      onChangeFitWindowMap={setFitWindowMap}
       hasFirstFrame={hasFirstFrame}
       streamStale={streamStale}
       setStreamStale={setStreamStale}
@@ -25958,6 +26193,7 @@ export default function App() {
                 ) : (
                   <>
                     <ControlCenterSsoSection
+                      ref={controlCenterSsoRef}
                       t={t}
                       onShowToast={showToast}
                       onSuccess={(sess, trustMode, ticketId) => {
@@ -26072,6 +26308,7 @@ export default function App() {
                         disabled={authBusy}
                         t={t}
                         onTokenChange={setTurnstileToken}
+                        onFallbackBrowserLogin={() => controlCenterSsoRef.current?.startBrowserLogin()}
                       />
                     )}
                     {showEmailOtpBlock && (

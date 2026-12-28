@@ -597,7 +597,9 @@
     "fbRemoteHostDisabledErr": "L'exportation des journaux est désactivée sur cet hôte distant. Activez-la dans le Centre de sécurité de l'hôte.",
     "fbRemoteHostUnsupportedErr": "Cette version de l'hôte distant ne prend pas encore en charge l'exportation des journaux de diagnostic.",
     "fbRemoteHostFetchFailedErr": "Échec de la récupération des journaux de l'hôte distant : {err}",
-    "fbDuplicateAlreadySubmittedToast": "Votre avis a déjà été envoyé ; ouverture de l'historique."
+    "fbDuplicateAlreadySubmittedToast": "Votre avis a déjà été envoyé ; ouverture de l'historique.",
+    "ssoBrowserLoginBtn": "Se connecter via le navigateur système",
+    "turnstileFallbackBrowserLoginBtn": "Utiliser le navigateur système"
   },
   "hosts": {
     "sectionTitle": "Maillage d’appareils",
@@ -1355,7 +1357,12 @@
     "winKeyHookBlockedDismiss": "Fermer l'avis",
     "resOrientationLandscape": "Paysage",
     "resOrientationPortrait": "Portrait",
-    "hostOtaCompletedToast": "Hôte mis à jour vers v{version}"
+    "hostOtaCompletedToast": "Hôte mis à jour vers v{version}",
+    "proViewOnlyShort": "Lecture seule",
+    "proControllingShort": "Contrôle actif",
+    "proViewOnlySwitchToControlTitle": "Mode lecture seule actif. Cliquez pour passer en mode contrôle.",
+    "proControllingSwitchToViewOnlyTitle": "Mode contrôle actif. Cliquez pour passer en mode lecture seule.",
+    "errVirtualDisplayWin10AdapterInitFailed": "Échec d'initialisation de l'écran virtuel Windows 10 : le pilote compatible a été tenté automatiquement, mais Windows n'a exposé aucune sortie exploitable. Vérifiez Windows Update, mettez à jour le pilote graphique ou redémarrez avant de réessayer."
   },
   "drawer": {
     "targetDeviceLabel": "Appareil / VM cible",
@@ -3327,7 +3334,9 @@
     "postEncCodeHint": "Définissez une phrase secrète avant de copier.",
     "copyEncryptedEnc1Btn": "Copier code chiffré (enc1/…)",
     "addAnotherBtn": "Ajouter un autre",
-    "doneBtn": "Terminé"
+    "doneBtn": "Terminé",
+    "reverseProxyTlsToggle": "Derrière un proxy inverse TLS 443 Nginx / Traefik / Caddy (domaine wss://)",
+    "reverseProxyHint": "Transférez HTTPS 443 depuis votre proxy inverse vers 127.0.0.1:{port} avec les en-têtes WebSocket (Upgrade / Connection) ; inutile d'exposer le port interne en clair."
   },
   "relaySync": {
     "importCodeBtn": "Importer code",
