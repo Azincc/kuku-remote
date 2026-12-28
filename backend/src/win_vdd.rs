@@ -24,9 +24,7 @@ use std::path::Path;
 #[cfg(target_os = "windows")]
 use std::path::PathBuf;
 
-#[cfg(any(target_os = "windows", test))]
 pub const VDD_RELEASE_VERSION: &str = "26.12.3";
-#[cfg(any(target_os = "windows", test))]
 pub const VDD_WIN10_RELEASE_VERSION: &str = "24.12.24";
 
 #[cfg(any(target_os = "windows", test))]
@@ -70,7 +68,6 @@ const EMBEDDED_VDD_WIN10_X64_ZIP: &[u8] =
 const EMBEDDED_VDD_WIN10_ARM64_ZIP: &[u8] =
     include_bytes!("../../src-tauri/windows/vdd/VirtualDisplayDriver-ARM64.Win10.Driver.Only.zip");
 
-#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VddDriverVariant {
     /// MttVDD `24.12.24` (`IddCx 1.10` / `UmdfExtensions = IddCx0102`) for Windows 10 (`1..22000`).
@@ -79,7 +76,6 @@ pub enum VddDriverVariant {
     Win11IddCx111,
 }
 
-#[cfg(any(target_os = "windows", test))]
 impl VddDriverVariant {
     pub const fn slug(self) -> &'static str {
         match self {
@@ -99,7 +95,6 @@ impl VddDriverVariant {
 /// Selects the compatible `MttVDD` driver build for the host Windows OS build number:
 /// - Windows 10 (`1..22000`, e.g. 19041–19045 / LTSC 2021) -> `Win10Legacy2412` (`24.12.24`)
 /// - Windows 11 (`>= 22000`) or unknown (`0`) -> `Win11IddCx111` (`26.12.3`)
-#[cfg(any(target_os = "windows", test))]
 pub const fn select_vdd_driver_variant_for_build(os_build: u32) -> VddDriverVariant {
     if is_windows_10_build(os_build) {
         VddDriverVariant::Win10Legacy2412
@@ -231,7 +226,6 @@ pub fn encode_mtt_pipe_command_utf16le(cmd: &str) -> Vec<u8> {
 }
 
 /// Escapes XML special characters inside `<gpu><friendlyname>...</friendlyname></gpu>`.
-#[cfg(any(target_os = "windows", test))]
 fn escape_xml_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -332,7 +326,6 @@ pub fn select_preferred_gpu_friendly_name_from_candidates(
 /// Returns `true` when Windows should default to D3D12 SwapChain (`MttVDD 26.12.3` on Windows 11,
 /// `build >= 22000`, or unknown `0`). Windows 10 (`build < 22000`) directly uses D3D11 SwapChain
 /// with `MttVDD 24.12.24` instead of probing D3D12 first and falling back.
-#[cfg(any(target_os = "windows", test))]
 pub const fn should_enable_d3d12_swapchain_for_build(os_build: u32) -> bool {
     os_build == 0 || os_build >= 22_000
 }
@@ -465,7 +458,6 @@ pub fn find_vdd_file_case_insensitive(dir: &Path, expected_name: &str) -> Option
 /// Returns `true` when `os_build` identifies Windows 10 (`1..22000`), where `MttVDD 26.12.3`
 /// may answer `MTTVirtualDisplayPipe` while `IddCx` rejects virtual adapter initialization
 /// (`0` outputs exposed by `EnumDisplayDevicesW`).
-#[cfg(any(target_os = "windows", test))]
 pub const fn is_windows_10_build(os_build: u32) -> bool {
     os_build > 0 && os_build < 22_000
 }
@@ -540,26 +532,26 @@ pub fn is_mtt_vdd_adapter_name(dev_str: &str, dev_id: &str) -> bool {
         || low_id.contains("mttvdd")
 }
 
-#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MttVddFastPathAction {
-    /// Pipe is live, >= 1 MttVDD adapter is exposed by GDI, and on-disk XML/count already match.
+    /// Pipe is live, >= 1 usable MttVDD adapter is exposed by GDI, and on-disk XML/count match.
     NoOp,
-    /// Pipe is live, >= 1 MttVDD adapter is exposed by GDI, and on-disk XML changed.
+    /// Pipe is live, >= 1 usable MttVDD adapter is exposed by GDI, and on-disk XML changed.
     ReloadDriver,
-    /// Pipe is live, >= 1 MttVDD adapter is exposed by GDI, and only requested count changed.
+    /// Pipe is live, >= 1 usable MttVDD adapter is exposed by GDI, and only requested count changed.
     SetDisplayCount,
-    /// Pipe is live, but `mtt_adapter_count == 0` -> must never no-op; run zero-output recovery.
+    /// Pipe is live, but `mtt_adapter_count == 0` or `usable_mtt_adapters == 0` (e.g. zombie
+    /// `att=false, enum_modes=0`) -> must never no-op; run zero-output recovery.
     RecoverZeroOutput,
 }
 
-#[cfg(any(target_os = "windows", test))]
 pub const fn decide_mtt_vdd_fast_path_action(
     mtt_adapter_count: u32,
+    usable_mtt_adapters: u32,
     xml_changed: bool,
     count_changed: bool,
 ) -> MttVddFastPathAction {
-    if mtt_adapter_count == 0 {
+    if mtt_adapter_count == 0 || usable_mtt_adapters == 0 {
         MttVddFastPathAction::RecoverZeroOutput
     } else if xml_changed {
         MttVddFastPathAction::ReloadDriver
@@ -570,7 +562,6 @@ pub const fn decide_mtt_vdd_fast_path_action(
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VddCreatePass1Action {
     Abort,
@@ -578,15 +569,18 @@ pub enum VddCreatePass1Action {
     RecoverZeroOutput,
 }
 
-#[cfg(any(target_os = "windows", test))]
 pub const fn decide_vdd_create_pass1_action(
     allow_auto_install: bool,
     provisioned_mtt: bool,
     attempted_provision_mtt: bool,
     mtt_adapter_count: u32,
+    usable_mtt_adapters: u32,
     attempted_zero_output_recovery: bool,
 ) -> VddCreatePass1Action {
-    if provisioned_mtt && mtt_adapter_count == 0 && !attempted_zero_output_recovery {
+    if provisioned_mtt
+        && (mtt_adapter_count == 0 || usable_mtt_adapters == 0)
+        && !attempted_zero_output_recovery
+    {
         return VddCreatePass1Action::RecoverZeroOutput;
     }
     if !allow_auto_install || provisioned_mtt || attempted_provision_mtt {
@@ -595,12 +589,10 @@ pub const fn decide_vdd_create_pass1_action(
     VddCreatePass1Action::ProvisionMtt
 }
 
-#[cfg(any(target_os = "windows", test))]
-pub const fn is_windows_vdd_driver_active(virt_cnt: u32, mtt_adapter_count: u32) -> bool {
-    virt_cnt > 0 || mtt_adapter_count > 0
+pub const fn is_windows_vdd_driver_active(virt_cnt: u32, usable_mtt_adapters: u32) -> bool {
+    virt_cnt > 0 || usable_mtt_adapters > 0
 }
 
-#[cfg(any(target_os = "windows", test))]
 #[allow(clippy::too_many_arguments)]
 pub fn classify_windows_vdd_host_status(
     os_compatible: bool,
@@ -613,6 +605,7 @@ pub fn classify_windows_vdd_host_status(
     real_phys_cnt: u32,
     virt_cnt: u32,
     mtt_adapter_count: u32,
+    usable_mtt_adapters: u32,
 ) -> (String, String) {
     if !os_compatible {
         (
@@ -621,7 +614,7 @@ pub fn classify_windows_vdd_host_status(
                 "Windows build {os_build} / IddCx.dll={iddcx_present} does not meet IddCx0102 minimum (Win10 1809+ build 17763)"
             ),
         )
-    } else if is_windows_vdd_driver_active(virt_cnt, mtt_adapter_count) {
+    } else if is_windows_vdd_driver_active(virt_cnt, usable_mtt_adapters) {
         let swapchain_label = if should_enable_d3d12_swapchain_for_build(os_build) {
             "D3D12 SwapChain"
         } else {
@@ -635,15 +628,22 @@ pub fn classify_windows_vdd_host_status(
         )
     } else if pipe_reachable {
         let target_variant = select_vdd_driver_variant_for_build(os_build);
+        let output_diag = if mtt_adapter_count > 0 {
+            format!(
+                "0 usable display outputs (mtt_adapter_count={mtt_adapter_count}, usable_mtt_adapters=0, enum_modes=0)"
+            )
+        } else {
+            "0 initialized display outputs".to_owned()
+        };
         let detail = if is_windows_10_build(os_build) {
             format!(
-                "Driver pipe ({driver_name}) is alive with 0 initialized display outputs; Windows 10 build {os_build} compatibility / IddCx adapter init failed for MttVDD {} (driver_variant={}, GPU: {preferred_gpu})",
+                "Driver pipe ({driver_name}) is alive with {output_diag}; Windows 10 build {os_build} compatibility / IddCx adapter init failed for MttVDD {} (driver_variant={}, GPU: {preferred_gpu})",
                 target_variant.release_version(),
                 target_variant.slug(),
             )
         } else {
             format!(
-                "Driver pipe ({driver_name}) is alive with 0 initialized display outputs (driver_variant={}, GPU: {preferred_gpu}); recovery will run automatically when needed",
+                "Driver pipe ({driver_name}) is alive with {output_diag} (driver_variant={}, GPU: {preferred_gpu}); recovery will run automatically when needed",
                 target_variant.slug(),
             )
         };
@@ -668,7 +668,6 @@ pub fn classify_windows_vdd_host_status(
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
 pub fn parse_vdd_xml_d3d12_swapchain(xml: &str) -> Option<bool> {
     let (_, after_open) = xml.split_once("<D3D12SwapChain>")?;
     let (raw, _) = after_open.split_once("</D3D12SwapChain>")?;
@@ -679,7 +678,6 @@ pub fn parse_vdd_xml_d3d12_swapchain(xml: &str) -> Option<bool> {
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
 pub fn format_vdd_xml_summary(xml_opt: Option<&str>) -> String {
     let Some(xml) = xml_opt else {
         return "count=none d3d12=none".to_owned();
@@ -689,7 +687,13 @@ pub fn format_vdd_xml_summary(xml_opt: Option<&str>) -> String {
         .unwrap_or_else(|| "unknown".to_owned());
     let d3d12_s = parse_vdd_xml_d3d12_swapchain(xml)
         .map(|b| b.to_string())
-        .unwrap_or_else(|| "unknown".to_owned());
+        .unwrap_or_else(|| {
+            if xml.contains("<options>") && !xml.contains("<iddcx>") {
+                "legacy2412".to_owned()
+            } else {
+                "unknown".to_owned()
+            }
+        });
     format!("count={count_s} d3d12={d3d12_s}")
 }
 
@@ -708,7 +712,6 @@ pub struct MttVddXmlSyncOutcome {
     pub count_changed: bool,
 }
 
-#[cfg(any(target_os = "windows", test))]
 pub fn parse_vdd_xml_monitor_count(xml: &str) -> Option<u32> {
     let (_, after_open) = xml.split_once("<count>")?;
     let (raw, _) = after_open.split_once("</count>")?;
@@ -717,30 +720,258 @@ pub fn parse_vdd_xml_monitor_count(xml: &str) -> Option<u32> {
 
 /// Clamps `vdd_settings.xml` `<count>` to `1..=4` so `MttVDD.dll` never logs
 /// `"Loading singular monitor (Monitor Count is not valid)"` when re-enabled.
-#[cfg(any(target_os = "windows", test))]
 pub fn effective_vdd_xml_monitor_count(desired_count: u32) -> u32 {
     desired_count.clamp(1, 4)
 }
 
+/// Simulates `MttVDD.dll 24.12.24` `LoadSettings` mode expansion (no deduplication):
+/// for every `<resolution>` `(w, h, res_hz)`, emits `(w, h, res_hz)` followed by
+/// `(w, h, g_hz)` for each `<g_refresh_rate>` in `<global>`.
+pub fn expand_mtt_vdd_2412_modes(xml: &str) -> Vec<(u32, u32, u32)> {
+    fn extract_tag_u32(block: &str, tag: &str) -> Option<u32> {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let (_, rest) = block.split_once(&open)?;
+        let (val, _) = rest.split_once(&close)?;
+        val.trim().parse::<u32>().ok()
+    }
+
+    let mut global_rates = Vec::new();
+    let mut scan = xml;
+    while let Some((_, after)) = scan.split_once("<g_refresh_rate>") {
+        let Some((val, tail)) = after.split_once("</g_refresh_rate>") else {
+            break;
+        };
+        if let Ok(hz) = val.trim().parse::<u32>() {
+            global_rates.push(hz);
+        }
+        scan = tail;
+    }
+
+    let mut expanded = Vec::new();
+    let mut res_scan = xml;
+    while let Some((_, after)) = res_scan.split_once("<resolution>") {
+        let Some((inside, tail)) = after.split_once("</resolution>") else {
+            break;
+        };
+        if let (Some(w), Some(h), Some(hz)) = (
+            extract_tag_u32(inside, "width"),
+            extract_tag_u32(inside, "height"),
+            extract_tag_u32(inside, "refresh_rate"),
+        ) {
+            expanded.push((w, h, hz));
+            for &g_hz in &global_rates {
+                expanded.push((w, h, g_hz));
+            }
+        }
+        res_scan = tail;
+    }
+    expanded
+}
+
+/// Returns `true` when an on-disk `vdd_settings.xml` contains `MttVDD 26.12.3`-only schema blocks
+/// (`<iddcx>`, `<colour>`, `<cursor>`, `<edid>`, standalone `<logging>` container), a non-`default`
+/// GPU binding, or duplicate/overflowing `(w, h, hz)` modes under `MttVDD 24.12.24`'s
+/// non-deduplicating Cartesian product loader.
+pub fn is_win10_legacy_2412_vdd_xml_incompatible(xml: &str) -> bool {
+    const WIN10_2412_MAX_EXPANDED_MODES: usize = 55;
+
+    for forbidden in [
+        "<iddcx>",
+        "<D3D12SwapChain>",
+        "<colour>",
+        "<cursor>",
+        "<edid>",
+        "<SendLogsThroughPipe>",
+    ] {
+        if xml.contains(forbidden) {
+            return true;
+        }
+    }
+
+    // Detect standalone 26.12.3 `<logging>` container outside `<options>...</options>`
+    let without_options = if let Some((before, after_open)) = xml.split_once("<options>") {
+        if let Some((_, after_close)) = after_open.split_once("</options>") {
+            format!("{before}{after_close}")
+        } else {
+            before.to_owned()
+        }
+    } else {
+        xml.to_owned()
+    };
+    if without_options.contains("<logging>") {
+        return true;
+    }
+
+    // Win10 24.12.24 must bind `<friendlyname>default</friendlyname>`
+    let Some((_, after_gpu)) = xml.split_once("<friendlyname>") else {
+        return true;
+    };
+    let Some((gpu_val, _)) = after_gpu.split_once("</friendlyname>") else {
+        return true;
+    };
+    if !gpu_val.trim().eq_ignore_ascii_case("default") {
+        return true;
+    }
+
+    let expanded = expand_mtt_vdd_2412_modes(xml);
+    if expanded.is_empty() || expanded.len() > WIN10_2412_MAX_EXPANDED_MODES {
+        return true;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(expanded.len());
+    for mode in expanded {
+        if !seen.insert(mode) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when on-disk `vdd_settings.xml` must be rewritten (missing, byte-different,
+/// or incompatible with `Win10Legacy2412` schema/deduplication invariants).
+pub fn should_rewrite_vdd_settings_xml(
+    old_xml: Option<&str>,
+    new_xml: &str,
+    variant: VddDriverVariant,
+) -> bool {
+    let Some(existing) = old_xml else {
+        return true;
+    };
+    if variant == VddDriverVariant::Win10Legacy2412
+        && is_win10_legacy_2412_vdd_xml_incompatible(existing)
+    {
+        return true;
+    }
+    existing != new_xml
+}
+
+/// Renders a pure, duplicate-free `vdd_settings.xml` matching `MttVDD 24.12.24`'s exact 5-block
+/// native schema (`<monitors>`, `<gpu><friendlyname>default</friendlyname></gpu>`, `<global>`,
+/// `<resolutions>`, `<options>`). Every `<resolution>` uses `<refresh_rate>30</refresh_rate>`
+/// while `<global>` holds disjoint rates (`60, 90, 120, 144` + custom rate when within budget),
+/// guaranteeing 0 Cartesian duplicates and total expanded modes `<= 55`.
+fn render_win10_legacy_2412_vdd_settings_xml(
+    count: u32,
+    custom_modes: &[(u32, u32, u32)],
+) -> String {
+    const WIN10_2412_MAX_EXPANDED_MODES: usize = 55;
+    const WIN10_2412_PER_RES_RATE: u32 = 30;
+
+    let clamped_count = effective_vdd_xml_monitor_count(count);
+    let mut global_rates: Vec<u32> = vec![60, 90, 120, 144];
+    let mut resolutions: Vec<(u32, u32)> = vec![
+        (1280, 720),
+        (1366, 768),
+        (1600, 900),
+        (1920, 1080),
+        (1920, 1200),
+        (2560, 1440),
+        (2560, 1600),
+        (3840, 2160),
+    ];
+
+    // Prioritize most recently requested custom modes while enforcing strict `<= 55` total
+    // expanded modes (`resolutions.len() * (1 + global_rates.len())`) and 0 duplicates.
+    for &(w, h, hz) in custom_modes.iter().rev() {
+        let cw = w.clamp(800, 7680);
+        let ch = h.clamp(600, 4320);
+        let chz = hz.clamp(24, 240);
+        let need_res = !resolutions.contains(&(cw, ch));
+        let need_hz = chz != WIN10_2412_PER_RES_RATE && !global_rates.contains(&chz);
+        let next_res_len = resolutions.len() + usize::from(need_res);
+        let next_rate_len = 1 + global_rates.len() + usize::from(need_hz);
+        if next_res_len * next_rate_len <= WIN10_2412_MAX_EXPANDED_MODES {
+            if need_res {
+                resolutions.push((cw, ch));
+            }
+            if need_hz {
+                global_rates.push(chz);
+            }
+        } else if need_res
+            && next_res_len * (1 + global_rates.len()) <= WIN10_2412_MAX_EXPANDED_MODES
+        {
+            resolutions.push((cw, ch));
+        }
+    }
+    global_rates.sort_unstable();
+
+    let mut global_xml = String::new();
+    for r in global_rates {
+        global_xml.push_str(&format!("        <g_refresh_rate>{r}</g_refresh_rate>\n"));
+    }
+
+    let mut res_xml = String::new();
+    for (w, h) in resolutions {
+        res_xml.push_str(&format!(
+            "        <resolution>\n            <width>{w}</width>\n            <height>{h}</height>\n            <refresh_rate>{WIN10_2412_PER_RES_RATE}</refresh_rate>\n        </resolution>\n"
+        ));
+    }
+
+    format!(
+        "<?xml version='1.0' encoding='utf-8'?>\n\
+<vdd_settings>\n\
+    <monitors>\n\
+        <count>{clamped_count}</count>\n\
+    </monitors>\n\
+    <gpu>\n\
+        <friendlyname>default</friendlyname>\n\
+    </gpu>\n\
+    <global>\n\
+{global_xml}    </global>\n\
+    <resolutions>\n\
+{res_xml}    </resolutions>\n\
+    <options>\n\
+        <CustomEdid>false</CustomEdid>\n\
+        <PreventSpoof>false</PreventSpoof>\n\
+        <EdidCeaOverride>false</EdidCeaOverride>\n\
+        <HardwareCursor>true</HardwareCursor>\n\
+        <SDR10bit>false</SDR10bit>\n\
+        <HDRPlus>false</HDRPlus>\n\
+        <logging>false</logging>\n\
+        <debuglogging>false</debuglogging>\n\
+    </options>\n\
+</vdd_settings>\n"
+    )
+}
+
+/// Renders the variant-appropriate `vdd_settings.xml`:
+/// - `VddDriverVariant::Win10Legacy2412` (`24.12.24`): pure 5-block native schema with
+///   `<friendlyname>default</friendlyname>`, disjoint per-resolution `30Hz` + `<global>` rates,
+///   0 Cartesian duplicates, and `<= 55` total modes.
+/// - `VddDriverVariant::Win11IddCx111` (`26.12.3`): full `26.12.3` schema with D3D12 SwapChain.
+pub fn render_vdd_settings_xml_for_variant(
+    count: u32,
+    custom_modes: &[(u32, u32, u32)],
+    gpu_friendly_name: Option<&str>,
+    variant: VddDriverVariant,
+) -> String {
+    match variant {
+        VddDriverVariant::Win10Legacy2412 => {
+            render_win10_legacy_2412_vdd_settings_xml(count, custom_modes)
+        }
+        VddDriverVariant::Win11IddCx111 => {
+            render_vdd_settings_xml_with_swapchain(count, custom_modes, gpu_friendly_name, true)
+        }
+    }
+}
+
 /// Renders a clean `vdd_settings.xml` containing `<monitors><count>{count}</count></monitors>`,
-/// high-refresh `<global>` rates, standard 16:9 / 16:10 presets, D3D12 SwapChain on Windows 10
-/// 2004+ / Windows 11 (`<D3D12SwapChain>true</D3D12SwapChain>` matching `MttVDD 26.12.3` default),
-/// primary DWM GPU binding (`default` when ambiguous), and any extra custom `(w, h, hz)` mode
-/// requested by the remote tablet / desktop controller.
-#[cfg(any(target_os = "windows", test))]
+/// high-refresh `<global>` rates, standard 16:9 / 16:10 presets, D3D12 SwapChain on Windows 11
+/// (`MttVDD 26.12.3`) or pure 5-block duplicate-free XML on Windows 10 (`MttVDD 24.12.24`),
+/// primary DWM GPU binding (`default` on Win10 or when ambiguous), and any extra custom
+/// `(w, h, hz)` mode requested by the remote tablet / desktop controller.
 pub fn render_vdd_settings_xml(
     count: u32,
     custom_modes: &[(u32, u32, u32)],
     gpu_friendly_name: Option<&str>,
 ) -> String {
     #[cfg(target_os = "windows")]
-    let d3d12_swapchain = should_enable_d3d12_swapchain_for_build(imp::detect_windows_os_build());
+    let variant = select_vdd_driver_variant_for_build(imp::detect_windows_os_build());
     #[cfg(not(target_os = "windows"))]
-    let d3d12_swapchain = true;
-    render_vdd_settings_xml_with_swapchain(count, custom_modes, gpu_friendly_name, d3d12_swapchain)
+    let variant = VddDriverVariant::Win11IddCx111;
+    render_vdd_settings_xml_for_variant(count, custom_modes, gpu_friendly_name, variant)
 }
 
-#[cfg(any(target_os = "windows", test))]
 pub fn render_vdd_settings_xml_with_swapchain(
     count: u32,
     custom_modes: &[(u32, u32, u32)],
@@ -1914,14 +2145,60 @@ mod imp {
         load_kuku_managed_state().is_some_and(|s| s.kuku_managed)
     }
 
-    /// Counts display adapters currently exposed by `EnumDisplayDevicesW` that belong to
-    /// `MttVDD` (`Virtual Display Driver`), excluding mirroring drivers and third-party IDDs.
-    pub fn count_mtt_display_adapters() -> u32 {
+    /// Checks whether a GDI display device exposes at least one valid display mode via
+    /// `EnumDisplaySettingsExW(..., 0, ...)`.
+    fn display_device_has_any_valid_mode(dev_name_w: *const u16) -> bool {
+        use windows::Win32::Graphics::Gdi::{
+            DEVMODEW, ENUM_DISPLAY_SETTINGS_FLAGS, ENUM_DISPLAY_SETTINGS_MODE,
+            EnumDisplaySettingsExW,
+        };
+        const EDS_ROTATEDMODE_FLAG: u32 = 0x0000_0004;
+        unsafe {
+            let mut dm_rot = DEVMODEW {
+                dmSize: size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if EnumDisplaySettingsExW(
+                windows::core::PCWSTR(dev_name_w),
+                ENUM_DISPLAY_SETTINGS_MODE(0),
+                &mut dm_rot,
+                ENUM_DISPLAY_SETTINGS_FLAGS(EDS_ROTATEDMODE_FLAG),
+            )
+            .as_bool()
+                && dm_rot.dmPelsWidth > 0
+                && dm_rot.dmPelsHeight > 0
+            {
+                return true;
+            }
+            let mut dm_plain = DEVMODEW {
+                dmSize: size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            EnumDisplaySettingsExW(
+                windows::core::PCWSTR(dev_name_w),
+                ENUM_DISPLAY_SETTINGS_MODE(0),
+                &mut dm_plain,
+                ENUM_DISPLAY_SETTINGS_FLAGS(0),
+            )
+            .as_bool()
+                && dm_plain.dmPelsWidth > 0
+                && dm_plain.dmPelsHeight > 0
+        }
+    }
+
+    /// Returns `(total_mtt_adapters, usable_mtt_adapters)` currently exposed by
+    /// `EnumDisplayDevicesW` for `MttVDD` (`Virtual Display Driver`), excluding mirroring drivers
+    /// and third-party IDDs. An adapter counts as usable only when it is attached to desktop
+    /// (`DISPLAY_DEVICE_ATTACHED_TO_DESKTOP`) or `EnumDisplaySettingsExW(..., 0, ...)` returns at
+    /// least one valid mode (filtering out `att=false, enum_modes=0` zombie outputs).
+    fn count_mtt_display_adapter_counts() -> (u32, u32) {
         use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+        const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x0000_0001;
         const DISPLAY_DEVICE_MIRRORING_DRIVER: u32 = 0x0000_0008;
         const WIN_ENUM_DISPLAY_DEVICES_CAP: u32 = 64;
 
-        let mut count = 0u32;
+        let mut total = 0u32;
+        let mut usable = 0u32;
         unsafe {
             for dev_idx in 0..WIN_ENUM_DISPLAY_DEVICES_CAP {
                 let mut dd = DISPLAY_DEVICEW {
@@ -1957,11 +2234,27 @@ mod imp {
                 let dev_str = String::from_utf16_lossy(&dd.DeviceString[..str_end]);
                 let dev_id = String::from_utf16_lossy(&dd.DeviceID[..id_end]);
                 if is_mtt_vdd_adapter_name(&dev_str, &dev_id) {
-                    count = count.saturating_add(1);
+                    total = total.saturating_add(1);
+                    let attached = (dd.StateFlags.0 & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
+                    if attached || display_device_has_any_valid_mode(dd.DeviceName.as_ptr()) {
+                        usable = usable.saturating_add(1);
+                    }
                 }
             }
         }
-        count
+        (total, usable)
+    }
+
+    /// Counts display adapters currently exposed by `EnumDisplayDevicesW` that belong to
+    /// `MttVDD` (`Virtual Display Driver`), excluding mirroring drivers and third-party IDDs.
+    pub fn count_mtt_display_adapters() -> u32 {
+        count_mtt_display_adapter_counts().0
+    }
+
+    /// Counts usable `MttVDD` display adapters (attached to desktop or exposing >= 1 valid mode via
+    /// `EnumDisplaySettingsExW`), excluding `att=false, enum_modes=0` zombie outputs.
+    pub fn count_usable_mtt_display_adapters() -> u32 {
+        count_mtt_display_adapter_counts().1
     }
 
     fn read_active_vdd_settings_xml_raw() -> Option<String> {
@@ -1991,20 +2284,17 @@ mod imp {
         let variant_slug = select_vdd_driver_variant_for_build(os_build).slug();
         let iddcx_present = is_windows_iddcx_present();
         let pipe_reachable = is_mtt_vdd_pipe_reachable();
-        let mtt_adapter_count = count_mtt_display_adapters();
+        let (mtt_adapter_count, usable_mtt_adapters) = count_mtt_display_adapter_counts();
         let xml_summary = current_vdd_xml_diag_summary();
         format!(
-            "os_build={os_build} driver_variant={variant_slug} iddcx_present={iddcx_present} pipe_reachable={pipe_reachable} mtt_adapter_count={mtt_adapter_count} xml=({xml_summary})"
+            "os_build={os_build} driver_variant={variant_slug} iddcx_present={iddcx_present} pipe_reachable={pipe_reachable} mtt_adapter_count={mtt_adapter_count} usable_mtt_adapters={usable_mtt_adapters} xml=({xml_summary})"
         )
     }
 
-    fn read_existing_mtt_vdd_xml_count() -> Option<u32> {
-        read_active_vdd_settings_xml_raw().and_then(|raw| parse_vdd_xml_monitor_count(&raw))
-    }
-
     /// Writes a conservative fallback `vdd_settings.xml` (`<friendlyname>default</friendlyname>`,
-    /// `<D3D12SwapChain>false</D3D12SwapChain>`) while preserving the requested monitor count and
-    /// custom modes, used to recover hosts where `MttVDD` initializes its pipe with 0 display outputs.
+    /// pure 5-block duplicate-free XML on Win10 `24.12.24` or `<D3D12SwapChain>false</D3D12SwapChain>`
+    /// on Win11 `26.12.3`) while preserving the requested monitor count and custom modes, used to
+    /// recover hosts where `MttVDD` initializes its pipe with 0 usable display outputs.
     fn write_safe_fallback_vdd_settings_on_disk(
         count: u32,
         mode_opt: Option<(u32, u32, u32)>,
@@ -2036,12 +2326,21 @@ mod imp {
 
         let xml_path = kuku_root.join("vdd_settings.xml");
         let desired_xml_count = effective_vdd_xml_monitor_count(count);
-        let fallback_xml = render_vdd_settings_xml_with_swapchain(
-            desired_xml_count,
-            &st.custom_modes,
-            Some("default"),
-            false,
-        );
+        let variant = current_target_vdd_variant();
+        let fallback_xml = match variant {
+            VddDriverVariant::Win10Legacy2412 => render_vdd_settings_xml_for_variant(
+                desired_xml_count,
+                &st.custom_modes,
+                Some("default"),
+                VddDriverVariant::Win10Legacy2412,
+            ),
+            VddDriverVariant::Win11IddCx111 => render_vdd_settings_xml_with_swapchain(
+                desired_xml_count,
+                &st.custom_modes,
+                Some("default"),
+                false,
+            ),
+        };
         std::fs::write(&xml_path, fallback_xml).is_ok()
     }
 
@@ -2116,17 +2415,23 @@ mod imp {
         save_kuku_managed_state(&st);
 
         let xml_path = kuku_root.join("vdd_settings.xml");
-        let gpu_name = detect_preferred_windows_gpu_friendly_name();
+        let variant = current_target_vdd_variant();
+        let gpu_name = if variant == VddDriverVariant::Win10Legacy2412 {
+            "default".to_owned()
+        } else {
+            detect_preferred_windows_gpu_friendly_name()
+        };
         let desired_xml_count = effective_vdd_xml_monitor_count(count);
         let old_xml = std::fs::read_to_string(&xml_path).ok();
         let old_count = old_xml.as_deref().and_then(parse_vdd_xml_monitor_count);
         let count_changed = old_count != Some(desired_xml_count);
-        let new_xml = render_vdd_settings_xml(
+        let new_xml = render_vdd_settings_xml_for_variant(
             desired_xml_count,
             &st.custom_modes,
             Some(&gpu_name),
+            variant,
         );
-        if old_xml.as_deref() == Some(new_xml.as_str()) {
+        if !should_rewrite_vdd_settings_xml(old_xml.as_deref(), &new_xml, variant) {
             return MttVddXmlSyncOutcome {
                 xml_changed: false,
                 count_changed: false,
@@ -2563,6 +2868,16 @@ mod imp {
                     let f: DiInstallDriverWFn = std::mem::transmute(proc);
                     let mut reboot: i32 = 0;
                     if f(ptr::null_mut(), inf_w.as_ptr(), DIIRFLAG_FORCE_INF, &mut reboot) != 0 {
+                        if reboot != 0 {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "win.vdd",
+                                &format!(
+                                    "DiInstallDriverW prestaged {} with reboot_required=true raw_reboot={reboot}",
+                                    inf_path.display()
+                                ),
+                            );
+                        }
                         return;
                     }
                 }
@@ -2648,7 +2963,7 @@ mod imp {
             spec.variant,
             prev_state.as_ref().map(|s| s.driver_variant.as_str()),
             prev_state.as_ref().map(|s| s.version.as_str()),
-            count_mtt_display_adapters(),
+            count_usable_mtt_display_adapters(),
         );
 
         let xml_count = effective_vdd_xml_monitor_count(initial_count);
@@ -2686,7 +3001,7 @@ mod imp {
         if !had_node {
             create_root_mttvdd_device_node(&inf_path)?;
         } else if !force_variant_reinstall && initial_count > 0 && is_mtt_vdd_pipe_reachable() {
-            if sync.xml_changed {
+            if sync.xml_changed || count_usable_mtt_display_adapters() == 0 {
                 let _ = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
             } else if sync.count_changed {
                 let _ = send_mtt_vdd_pipe_command(&format!("SETDISPLAYCOUNT {initial_count}"));
@@ -2710,13 +3025,34 @@ mod imp {
                 &mut reboot_required,
             )
         };
+        let needs_reboot = reboot_required != 0;
         if ok == 0 {
             let err = unsafe { GetLastError() };
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Error,
+                "win.vdd",
+                &format!(
+                    "UpdateDriverForPlugAndPlayDevicesW failed driver_variant={} force_variant_reinstall={force_variant_reinstall} reboot_required={needs_reboot} raw_reboot={reboot_required} err={err:#010x}",
+                    spec.variant_slug,
+                ),
+            );
             return Err(format!(
-                "UpdateDriverForPlugAndPlayDevicesW failed for Root\\MttVDD (driver_variant={}, Win32 err={err:#010x})",
+                "UpdateDriverForPlugAndPlayDevicesW failed for Root\\MttVDD (driver_variant={}, reboot_required={needs_reboot}, Win32 err={err:#010x})",
                 spec.variant_slug,
             ));
         }
+        kuku_proto::record_diag(
+            if needs_reboot {
+                kuku_proto::DiagLevel::Warn
+            } else {
+                kuku_proto::DiagLevel::Info
+            },
+            "win.vdd",
+            &format!(
+                "UpdateDriverForPlugAndPlayDevicesW ok driver_variant={} force_variant_reinstall={force_variant_reinstall} reboot_required={needs_reboot} raw_reboot={reboot_required}",
+                spec.variant_slug,
+            ),
+        );
 
         mark_kuku_managed_vdd_installed(&spec);
 
@@ -2778,6 +3114,9 @@ mod imp {
                 builder = builder.proxy(reqwest::Proxy::custom(
                     kuku_remote::system_proxy::resolve_http_proxy_for_url,
                 ));
+            }
+            if let Ok(tls) = kuku_remote::ws::rustls_http_client_config() {
+                builder = builder.tls_backend_preconfigured(tls);
             }
             let client = builder
                 .build()
@@ -2863,27 +3202,31 @@ mod imp {
         }
     }
 
-    fn poll_mtt_display_adapters(max_iters: u8, interval_ms: u64) -> u32 {
+    fn poll_usable_mtt_display_adapters(max_iters: u8, interval_ms: u64) -> (u32, u32) {
         for idx in 0..max_iters {
-            let count = count_mtt_display_adapters();
-            if count > 0 {
-                return count;
+            let counts = count_mtt_display_adapter_counts();
+            if counts.1 > 0 {
+                return counts;
             }
             if idx + 1 < max_iters {
                 std::thread::sleep(std::time::Duration::from_millis(interval_ms));
             }
         }
-        count_mtt_display_adapters()
+        count_mtt_display_adapter_counts()
     }
 
-    /// Executes zero-output recovery when `MttVDD` has 0 adapters exposed in `EnumDisplayDevicesW`:
+    /// Executes zero-output recovery when `MttVDD` has 0 usable adapters exposed in
+    /// `EnumDisplayDevicesW` / `EnumDisplaySettingsExW` (including zombie `att=false, enum_modes=0`
+    /// outputs):
     /// 1. Unless `force_safe_xml_pnp_bounce` is set, first sends `RELOAD_DRIVER` +
     ///    `SETDISPLAYCOUNT {desired_count}` over `MTTVirtualDisplayPipe` and polls briefly.
-    /// 2. If still 0 adapters, writes safe fallback `vdd_settings.xml` (`default` GPU,
-    ///    `D3D12SwapChain=false`) and performs a PnP power-cycle (`DICS_DISABLE` -> wait pipe stop
-    ///    -> `DICS_ENABLE` -> wait pipe up) before re-checking `count_mtt_display_adapters()`.
-    /// 3. If still 0 adapters on Windows 10 (`os_build < 22_000`), records a structured error
-    ///    diagnostic (`VIRTUAL_DISPLAY_WIN10_ADAPTER_INIT_FAILED`) and returns `Err`.
+    /// 2. If still 0 usable adapters, writes safe fallback `vdd_settings.xml` (pure 5-block
+    ///    duplicate-free XML with `default` GPU on Win10 `24.12.24`, or `default` GPU +
+    ///    `D3D12SwapChain=false` on Win11 `26.12.3`) and performs a PnP power-cycle
+    ///    (`DICS_DISABLE` -> wait pipe stop -> `DICS_ENABLE` -> wait pipe up) before re-checking
+    ///    `count_usable_mtt_display_adapters()`.
+    /// 3. If still 0 usable adapters on Windows 10 (`os_build < 22_000`), records a structured
+    ///    error diagnostic (`VIRTUAL_DISPLAY_WIN10_ADAPTER_INIT_FAILED`) and returns `Err`.
     fn recover_mtt_vdd_zero_output_locked(
         width: u32,
         height: u32,
@@ -2908,8 +3251,8 @@ mod imp {
             if count_ok {
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
-            let after_pipe_count = poll_mtt_display_adapters(8, 150);
-            if after_pipe_count > 0 {
+            let (_, after_pipe_usable) = poll_usable_mtt_display_adapters(8, 150);
+            if after_pipe_usable > 0 {
                 let telemetry = format_vdd_env_telemetry_fields();
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Info,
@@ -2919,11 +3262,11 @@ mod imp {
                         started_at.elapsed().as_millis(),
                     ),
                 );
-                return Ok(after_pipe_count);
+                return Ok(after_pipe_usable);
             }
         }
 
-        // Still 0 MttVDD adapters -> write safe fallback XML (`default` GPU + D3D11 SwapChain)
+        // Still 0 usable MttVDD adapters -> write pure/safe fallback XML (`default` GPU)
         // and perform a PnP power-cycle (`DICS_DISABLE` -> wait pipe stop -> `DICS_ENABLE` -> wait pipe up).
         let mut safe_xml_written = false;
         let mut pipe_stopped = false;
@@ -2980,7 +3323,7 @@ mod imp {
             }
         }
 
-        let final_mtt_count = poll_mtt_display_adapters(10, 150);
+        let (final_mtt_count, final_usable_count) = poll_usable_mtt_display_adapters(10, 150);
         let os_build = detect_windows_os_build();
         let variant = select_vdd_driver_variant_for_build(os_build);
         let iddcx_present = is_windows_iddcx_present();
@@ -2988,23 +3331,23 @@ mod imp {
         let xml_summary = current_vdd_xml_diag_summary();
 
         kuku_proto::record_diag(
-            if final_mtt_count > 0 {
+            if final_usable_count > 0 {
                 kuku_proto::DiagLevel::Info
             } else {
                 kuku_proto::DiagLevel::Warn
             },
             "win.vdd",
             &format!(
-                "ensure_vdd zero_output_pnp_recovery elapsed_ms={} desired_count={desired_xml_count} force_pnp={force_safe_xml_pnp_bounce} elevated={elevated} reload_ok={reload_ok} count_ok={count_ok} safe_xml_written={safe_xml_written} pipe_stopped={pipe_stopped} pipe_restarted={pipe_restarted} pnp_err={} os_build={os_build} driver_variant={} iddcx_present={iddcx_present} pipe_reachable={pipe_reachable} mtt_adapter_count={final_mtt_count} xml=({xml_summary})",
+                "ensure_vdd zero_output_pnp_recovery elapsed_ms={} desired_count={desired_xml_count} force_pnp={force_safe_xml_pnp_bounce} elevated={elevated} reload_ok={reload_ok} count_ok={count_ok} safe_xml_written={safe_xml_written} pipe_stopped={pipe_stopped} pipe_restarted={pipe_restarted} pnp_err={} os_build={os_build} driver_variant={} iddcx_present={iddcx_present} pipe_reachable={pipe_reachable} mtt_adapter_count={final_mtt_count} usable_mtt_adapters={final_usable_count} xml=({xml_summary})",
                 started_at.elapsed().as_millis(),
                 pnp_err.as_deref().unwrap_or("none"),
                 variant.slug(),
             ),
         );
 
-        if final_mtt_count == 0 && is_windows_10_build(os_build) {
+        if final_usable_count == 0 && is_windows_10_build(os_build) {
             let msg = format!(
-                "VIRTUAL_DISPLAY_WIN10_ADAPTER_INIT_FAILED: Windows 10 build {os_build} (iddcx_present={iddcx_present}) rejected MttVDD {} (driver_variant={}) IddCx adapter initialization (pipe_reachable={pipe_reachable}, mtt_adapter_count=0, xml=({xml_summary})) after safe-XML D3D11 + PnP power-cycle recovery",
+                "VIRTUAL_DISPLAY_WIN10_ADAPTER_INIT_FAILED: Windows 10 build {os_build} (iddcx_present={iddcx_present}) rejected MttVDD {} (driver_variant={}) IddCx adapter initialization (pipe_reachable={pipe_reachable}, mtt_adapter_count={final_mtt_count}, usable_mtt_adapters=0, xml=({xml_summary})) after pure-XML + PnP power-cycle recovery",
                 variant.release_version(),
                 variant.slug(),
             );
@@ -3012,7 +3355,7 @@ mod imp {
             return Err(msg);
         }
 
-        Ok(final_mtt_count)
+        Ok(final_usable_count)
     }
 
     /// Bounded zero-output recovery entry point invoked by `create_virtual_display_internal` when
@@ -3059,7 +3402,7 @@ mod imp {
                 target_variant,
                 managed_state.as_ref().map(|s| s.driver_variant.as_str()),
                 managed_state.as_ref().map(|s| s.version.as_str()),
-                count_mtt_display_adapters(),
+                count_usable_mtt_display_adapters(),
             );
         if needs_variant_reinstall {
             let telemetry = format_vdd_env_telemetry_fields();
@@ -3092,9 +3435,10 @@ mod imp {
             } else {
                 // Fast path: `MttVDD` named pipe is already live!
                 if is_mtt_vdd_pipe_reachable() {
-                    let mtt_adapter_count = count_mtt_display_adapters();
+                    let (mtt_adapter_count, usable_mtt_adapters) =
+                        count_mtt_display_adapter_counts();
                     if !elevated
-                        && mtt_adapter_count > 0
+                        && usable_mtt_adapters > 0
                         && let Some(Ok(())) = crate::win_service::uac_bridge_provision_vdd(
                             "",
                             width,
@@ -3122,14 +3466,21 @@ mod imp {
                         )
                     } else {
                         let desired_xml_count = effective_vdd_xml_monitor_count(desired_count);
-                        let existing_count = read_existing_mtt_vdd_xml_count();
+                        let existing_raw = read_active_vdd_settings_xml_raw();
+                        let existing_count =
+                            existing_raw.as_deref().and_then(parse_vdd_xml_monitor_count);
+                        let legacy_incompatible = target_variant == VddDriverVariant::Win10Legacy2412
+                            && existing_raw
+                                .as_deref()
+                                .is_some_and(is_win10_legacy_2412_vdd_xml_incompatible);
                         MttVddXmlSyncOutcome {
-                            xml_changed: false,
+                            xml_changed: legacy_incompatible,
                             count_changed: existing_count != Some(desired_xml_count),
                         }
                     };
                     match decide_mtt_vdd_fast_path_action(
                         mtt_adapter_count,
+                        usable_mtt_adapters,
                         sync.xml_changed,
                         sync.count_changed,
                     ) {
@@ -3562,7 +3913,7 @@ mod imp {
             while std::time::Instant::now() < pipe_deadline {
                 if is_mtt_vdd_pipe_reachable() {
                     if pipe_was_reachable {
-                        if sync.xml_changed {
+                        if sync.xml_changed || count_usable_mtt_display_adapters() == 0 {
                             let _ = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
                         } else if sync.count_changed {
                             let _ = send_mtt_vdd_pipe_command(&format!(
@@ -3682,13 +4033,13 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 pub use imp::{
-    WindowsVddEnvProbe, count_mtt_display_adapters, current_vdd_xml_diag_summary,
-    detect_preferred_windows_gpu_friendly_name, disable_mtt_vdd_driver,
-    ensure_windows_vdd_provisioned_and_active, format_vdd_env_telemetry_fields,
-    handle_elevated_vdd_cli_provision, handle_service_bundled_vdd_provision,
-    is_kuku_managed_mtt_vdd, is_mtt_vdd_pipe_reachable, is_mtt_vdd_wudf_registered,
-    probe_windows_vdd_environment, read_headless_vdd_flag, recover_windows_vdd_zero_output,
-    set_mtt_vdd_display_count, write_headless_vdd_flag,
+    WindowsVddEnvProbe, count_mtt_display_adapters, count_usable_mtt_display_adapters,
+    current_vdd_xml_diag_summary, detect_preferred_windows_gpu_friendly_name,
+    disable_mtt_vdd_driver, ensure_windows_vdd_provisioned_and_active,
+    format_vdd_env_telemetry_fields, handle_elevated_vdd_cli_provision,
+    handle_service_bundled_vdd_provision, is_kuku_managed_mtt_vdd, is_mtt_vdd_pipe_reachable,
+    is_mtt_vdd_wudf_registered, probe_windows_vdd_environment, read_headless_vdd_flag,
+    recover_windows_vdd_zero_output, set_mtt_vdd_display_count, write_headless_vdd_flag,
 };
 
 #[cfg(test)]
@@ -4074,58 +4425,86 @@ Driver Version:     11/01/2025 32.0.15.6603\r\n";
     fn fast_path_and_pass1_recovery_decisions_never_noop_with_zero_mtt_adapters() {
         // When `mtt_adapter_count == 0`, NEVER take `NoOp` even if XML and count did not change.
         assert_eq!(
-            decide_mtt_vdd_fast_path_action(0, false, false),
+            decide_mtt_vdd_fast_path_action(0, 0, false, false),
             MttVddFastPathAction::RecoverZeroOutput
         );
         assert_eq!(
-            decide_mtt_vdd_fast_path_action(0, true, false),
+            decide_mtt_vdd_fast_path_action(0, 0, true, false),
             MttVddFastPathAction::RecoverZeroOutput
         );
         assert_eq!(
-            decide_mtt_vdd_fast_path_action(0, false, true),
+            decide_mtt_vdd_fast_path_action(0, 0, false, true),
             MttVddFastPathAction::RecoverZeroOutput
         );
-        // Once >= 1 MttVDD adapter exists in GDI, follow normal minimal-command fast paths.
+        // Zombie output (`mtt_adapter_count == 1 && usable_mtt_adapters == 0`, e.g. `\\.\DISPLAY19`
+        // `att=false, enum_modes=0`): NEVER take `NoOp`; must trigger recovery!
         assert_eq!(
-            decide_mtt_vdd_fast_path_action(1, false, false),
+            decide_mtt_vdd_fast_path_action(1, 0, false, false),
+            MttVddFastPathAction::RecoverZeroOutput
+        );
+        assert_eq!(
+            decide_mtt_vdd_fast_path_action(1, 0, true, false),
+            MttVddFastPathAction::RecoverZeroOutput
+        );
+        assert_eq!(
+            decide_mtt_vdd_fast_path_action(1, 0, false, true),
+            MttVddFastPathAction::RecoverZeroOutput
+        );
+        // Once >= 1 usable MttVDD adapter exists in GDI, follow normal minimal-command fast paths.
+        assert_eq!(
+            decide_mtt_vdd_fast_path_action(1, 1, false, false),
             MttVddFastPathAction::NoOp
         );
         assert_eq!(
-            decide_mtt_vdd_fast_path_action(1, true, true),
+            decide_mtt_vdd_fast_path_action(1, 1, true, true),
             MttVddFastPathAction::ReloadDriver
         );
         assert_eq!(
-            decide_mtt_vdd_fast_path_action(1, false, true),
+            decide_mtt_vdd_fast_path_action(1, 1, false, true),
             MttVddFastPathAction::SetDisplayCount
         );
 
         // `create_virtual_display_internal` pass == 1 decisions:
         // - `provisioned_mtt == true` + 0 MttVDD adapters + not yet recovered -> RecoverZeroOutput (once!)
         assert_eq!(
-            decide_vdd_create_pass1_action(true, true, true, 0, false),
+            decide_vdd_create_pass1_action(true, true, true, 0, 0, false),
             VddCreatePass1Action::RecoverZeroOutput
         );
         assert_eq!(
-            decide_vdd_create_pass1_action(false, true, true, 0, false),
+            decide_vdd_create_pass1_action(false, true, true, 0, 0, false),
+            VddCreatePass1Action::RecoverZeroOutput
+        );
+        // - Zombie output (`mtt_adapter_count == 1 && usable_mtt_adapters == 0`): MUST return
+        //   `RecoverZeroOutput`, NEVER `Abort`!
+        assert_eq!(
+            decide_vdd_create_pass1_action(true, true, true, 1, 0, false),
+            VddCreatePass1Action::RecoverZeroOutput
+        );
+        assert_eq!(
+            decide_vdd_create_pass1_action(false, true, true, 1, 0, false),
             VddCreatePass1Action::RecoverZeroOutput
         );
         // - Bounded to 1 recovery pass: once attempted, abort.
         assert_eq!(
-            decide_vdd_create_pass1_action(true, true, true, 0, true),
+            decide_vdd_create_pass1_action(true, true, true, 0, 0, true),
             VddCreatePass1Action::Abort
         );
-        // - If MttVDD adapters are already present, don't force zero-output recovery.
         assert_eq!(
-            decide_vdd_create_pass1_action(true, true, true, 1, false),
+            decide_vdd_create_pass1_action(true, true, true, 1, 0, true),
+            VddCreatePass1Action::Abort
+        );
+        // - If usable MttVDD adapters are already present, don't force zero-output recovery.
+        assert_eq!(
+            decide_vdd_create_pass1_action(true, true, true, 1, 1, false),
             VddCreatePass1Action::Abort
         );
         // - Stale third-party registry remnants (never attempted MttVDD) -> ProvisionMtt.
         assert_eq!(
-            decide_vdd_create_pass1_action(true, false, false, 0, false),
+            decide_vdd_create_pass1_action(true, false, false, 0, 0, false),
             VddCreatePass1Action::ProvisionMtt
         );
         assert_eq!(
-            decide_vdd_create_pass1_action(false, false, false, 0, false),
+            decide_vdd_create_pass1_action(false, false, false, 0, 0, false),
             VddCreatePass1Action::Abort
         );
     }
@@ -4172,15 +4551,35 @@ Driver Version:     11/01/2025 32.0.15.6603\r\n";
             true,
             true,
             true,
-            "MttVDD 26.12.3",
+            "MttVDD 24.12.24",
             "NVIDIA GeForce RTX 3060",
             1,
+            0,
             0,
             0,
         );
         assert_ne!(code_w10, "ready");
         assert!(detail_w10.contains("0 initialized display outputs"));
         assert!(detail_w10.contains("Windows 10"));
+
+        // Zombie output (`mtt_adapter_count == 1, usable_mtt_adapters == 0`) must NEVER report "ready"
+        assert!(!is_windows_vdd_driver_active(0, 0));
+        let (code_zombie, detail_zombie) = classify_windows_vdd_host_status(
+            true,
+            19_044,
+            true,
+            true,
+            true,
+            "MttVDD 24.12.24",
+            "NVIDIA GeForce RTX 3060",
+            1,
+            0,
+            1,
+            0,
+        );
+        assert_ne!(code_zombie, "ready");
+        assert!(detail_zombie.contains("mtt_adapter_count=1"));
+        assert!(detail_zombie.contains("usable_mtt_adapters=0"));
 
         let (code_w11_zero, detail_w11_zero) = classify_windows_vdd_host_status(
             true,
@@ -4191,6 +4590,7 @@ Driver Version:     11/01/2025 32.0.15.6603\r\n";
             "MttVDD 26.12.3",
             "NVIDIA GeForce RTX 4070",
             1,
+            0,
             0,
             0,
         );
@@ -4210,6 +4610,7 @@ Driver Version:     11/01/2025 32.0.15.6603\r\n";
             1,
             0,
             1,
+            1,
         );
         assert_eq!(code_ready_d3d12, "ready");
         assert!(detail_ready_d3d12.contains("D3D12 SwapChain"));
@@ -4220,8 +4621,9 @@ Driver Version:     11/01/2025 32.0.15.6603\r\n";
             true,
             true,
             true,
-            "MttVDD 26.12.3",
+            "MttVDD 24.12.24",
             "Intel UHD 630",
+            1,
             1,
             1,
             1,
@@ -4234,5 +4636,176 @@ Driver Version:     11/01/2025 32.0.15.6603\r\n";
         assert_eq!(parse_vdd_xml_d3d12_swapchain(&safe_xml), Some(false));
         assert_eq!(format_vdd_xml_summary(Some(&safe_xml)), "count=2 d3d12=false");
         assert_eq!(format_vdd_xml_summary(None), "count=none d3d12=none");
+        let win10_xml = render_vdd_settings_xml_for_variant(
+            1,
+            &[],
+            Some("NVIDIA GeForce RTX 3060"),
+            VddDriverVariant::Win10Legacy2412,
+        );
+        assert_eq!(
+            format_vdd_xml_summary(Some(&win10_xml)),
+            "count=1 d3d12=legacy2412"
+        );
+    }
+
+    #[test]
+    fn fb_8bfbff80_win10_2412_xml_is_pure_five_block_and_zero_cartesian_duplicates() {
+        // 1. Even when a discrete GPU name and multiple custom modes (including 30Hz & custom Hz)
+        //    are passed, Win10 24.12.24 emits ONLY the 5 native blocks with `<friendlyname>default</friendlyname>`,
+        //    ZERO 26.12.3 blocks, ZERO duplicate `(w, h, hz)` modes after Cartesian expansion, and <= 55 modes.
+        for custom_modes in [
+            &[][..],
+            &[(1920, 1080, 60)][..],
+            &[(2360, 1640, 120)][..],
+            &[(2360, 1640, 30)][..],
+            &[(2360, 1640, 75)][..],
+            &[
+                (1920, 1080, 60),
+                (2048, 1280, 60),
+                (2360, 1640, 120),
+                (2480, 2200, 90),
+                (2880, 1800, 60),
+            ][..],
+        ] {
+            let xml = render_vdd_settings_xml_for_variant(
+                1,
+                custom_modes,
+                Some("NVIDIA GeForce RTX 3060"),
+                VddDriverVariant::Win10Legacy2412,
+            );
+            assert!(xml.contains("<monitors>"));
+            assert!(xml.contains("<count>1</count>"));
+            assert!(xml.contains("<friendlyname>default</friendlyname>"));
+            assert!(!xml.contains("RTX 3060"));
+            assert!(xml.contains("<global>"));
+            assert!(xml.contains("<resolutions>"));
+            assert!(xml.contains("<options>"));
+            assert!(xml.contains("<CustomEdid>false</CustomEdid>"));
+            assert!(xml.contains("<PreventSpoof>false</PreventSpoof>"));
+            assert!(xml.contains("<EdidCeaOverride>false</EdidCeaOverride>"));
+            assert!(xml.contains("<HardwareCursor>true</HardwareCursor>"));
+            assert!(xml.contains("<SDR10bit>false</SDR10bit>"));
+            assert!(xml.contains("<HDRPlus>false</HDRPlus>"));
+            assert!(xml.contains("<logging>false</logging>"));
+            assert!(xml.contains("<debuglogging>false</debuglogging>"));
+
+            // Forbidden 26.12.3 blocks must NEVER appear
+            assert!(!xml.contains("<iddcx>"));
+            assert!(!xml.contains("<D3D12SwapChain>"));
+            assert!(!xml.contains("<colour>"));
+            assert!(!xml.contains("<cursor>"));
+            assert!(!xml.contains("<edid>"));
+            assert!(!xml.contains("<SendLogsThroughPipe>"));
+            assert!(!is_win10_legacy_2412_vdd_xml_incompatible(&xml));
+
+            // Simulate MttVDD 24.12.24 LoadSettings Cartesian product: 0 duplicates & <= 55 modes
+            let expanded = expand_mtt_vdd_2412_modes(&xml);
+            assert!(!expanded.is_empty());
+            assert!(
+                expanded.len() <= 55,
+                "Win10 24.12.24 expanded modes exceeded 55: got {}",
+                expanded.len()
+            );
+            let unique: std::collections::HashSet<_> = expanded.iter().copied().collect();
+            assert_eq!(
+                unique.len(),
+                expanded.len(),
+                "Win10 24.12.24 expanded modes must have 0 duplicates"
+            );
+            // Every resolution uses 30Hz and `<global>` must never duplicate 30Hz
+            assert!(!xml.contains("<g_refresh_rate>30</g_refresh_rate>"));
+        }
+
+        // Verify custom resolution + custom refresh rate (2360x1640@75) is present in expanded modes
+        let xml_custom = render_vdd_settings_xml_for_variant(
+            1,
+            &[(2360, 1640, 75)],
+            Some("Intel UHD Graphics 630"),
+            VddDriverVariant::Win10Legacy2412,
+        );
+        let expanded_custom = expand_mtt_vdd_2412_modes(&xml_custom);
+        assert!(expanded_custom.contains(&(2360, 1640, 75)));
+        assert!(expanded_custom.contains(&(2360, 1640, 30)));
+        assert!(expanded_custom.contains(&(1920, 1080, 60)));
+
+        // 2. Polluted 26.12.3 XML or duplicate-refresh-rate XML on disk forces rewrite on Win10 24.12.24
+        let polluted_2612 = render_vdd_settings_xml_for_variant(
+            1,
+            &[],
+            Some("NVIDIA GeForce RTX 3060"),
+            VddDriverVariant::Win11IddCx111,
+        );
+        assert!(is_win10_legacy_2412_vdd_xml_incompatible(&polluted_2612));
+        assert!(should_rewrite_vdd_settings_xml(
+            Some(&polluted_2612),
+            &xml_custom,
+            VddDriverVariant::Win10Legacy2412,
+        ));
+
+        let dup_rate_xml = xml_custom.replace(
+            "<refresh_rate>30</refresh_rate>",
+            "<refresh_rate>60</refresh_rate>",
+        );
+        assert!(is_win10_legacy_2412_vdd_xml_incompatible(&dup_rate_xml));
+        assert!(should_rewrite_vdd_settings_xml(
+            Some(&dup_rate_xml),
+            &xml_custom,
+            VddDriverVariant::Win10Legacy2412,
+        ));
+
+        // 3. Win11 26.12.3 stays 100% backward compatible (preserves GPU name & 26.12.3 blocks)
+        assert!(polluted_2612.contains("<friendlyname>NVIDIA GeForce RTX 3060</friendlyname>"));
+        assert!(polluted_2612.contains("<iddcx>"));
+        assert!(polluted_2612.contains("<D3D12SwapChain>true</D3D12SwapChain>"));
+        assert!(polluted_2612.contains("<colour>"));
+        assert!(polluted_2612.contains("<cursor>"));
+        assert!(polluted_2612.contains("<edid>"));
+        assert!(polluted_2612.contains("<SendLogsThroughPipe>false</SendLogsThroughPipe>"));
+        assert!(!should_rewrite_vdd_settings_xml(
+            Some(&polluted_2612),
+            &polluted_2612,
+            VddDriverVariant::Win11IddCx111,
+        ));
+    }
+
+    #[test]
+    fn bug_d03_03_and_d03_04_win10_mtt_vdd_variant_and_ghost_cleanup_regression() {
+        // BUG-D03-03: Win10 (<22000) selects Win10Legacy2412 (IddCx <= 1.10); Win11 (>=22000) selects Win11IddCx111.
+        assert_eq!(
+            select_vdd_driver_variant_for_build(19_045),
+            VddDriverVariant::Win10Legacy2412
+        );
+        assert_eq!(
+            select_vdd_driver_variant_for_build(22_631),
+            VddDriverVariant::Win11IddCx111
+        );
+        assert!(should_force_vdd_variant_reinstall(
+            VddDriverVariant::Win10Legacy2412,
+            Some("win11_26.12.3"),
+            Some("26.12.3"),
+            1
+        ));
+        assert!(!should_force_vdd_variant_reinstall(
+            VddDriverVariant::Win10Legacy2412,
+            Some("win10_24.12.24"),
+            Some("24.12.24"),
+            1
+        ));
+
+        // MttVDD vs competing virtual display driver classification
+        assert!(is_mtt_vdd_adapter_name("Virtual Display Driver", "ROOT\\MttVDD"));
+        assert!(is_competing_remote_app_vdd_name("UU Remote Virtual Display"));
+        assert!(is_competing_remote_app_vdd_name("ToDesk Virtual Display"));
+        assert!(is_generic_non_mtt_idd_name("Parsec Virtual Display Adapter"));
+        assert!(!is_competing_remote_app_vdd_name("NVIDIA GeForce RTX 4080"));
+
+        // BUG-D03-04: Disabling wireless second display disables KuKu-managed MttVDD so zero Ghost displays linger.
+        assert!(should_disable_mtt_vdd_for_count(0, true));
+        assert!(!should_disable_mtt_vdd_for_count(0, false));
+        assert!(!should_disable_mtt_vdd_for_count(1, true));
+
+        let xml = render_vdd_settings_xml_with_swapchain(1, &[], Some("default"), false);
+        assert_eq!(parse_vdd_xml_monitor_count(&xml), Some(1));
+        assert_eq!(effective_vdd_xml_monitor_count(1), 1);
     }
 }

@@ -307,6 +307,7 @@ export interface OfficialRelayNodeCert {
   supports_http_tunnel?: boolean;
   tls_enabled?: boolean;
   pool_kind?: "official_managed" | "community_contributed" | string;
+  pool_tier?: "premium" | "standard" | "onboarding" | string;
   max_parallel_lanes?: number;
   node_pubkey_hex: string;
   issued_at_ms: number;
@@ -2224,6 +2225,9 @@ export interface KeepAwakeStatus {
   active: boolean;
   prevent_lid_sleep: boolean;
   lid_sleep_supported: boolean;
+  only_on_ac_power?: boolean;
+  on_ac_power?: boolean | null;
+  paused_on_battery?: boolean;
   platform: string;
   method: string;
   detail: string;

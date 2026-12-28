@@ -6165,8 +6165,9 @@ pub fn virtual_display_host_status() -> super::VirtualDisplayHostStatus {
     let mons = enumerate_sorted_monitors_win32();
     let (real_phys_cnt, virt_cnt, basic_only) = count_windows_display_kinds(&mons);
     let mtt_adapter_count = crate::win_vdd::count_mtt_display_adapters();
+    let usable_mtt_adapters = crate::win_vdd::count_usable_mtt_display_adapters();
     let any_driver = probe.wudf_registered || has_windows_virtual_display_driver();
-    let driver_active = crate::win_vdd::is_windows_vdd_driver_active(virt_cnt, mtt_adapter_count);
+    let driver_active = crate::win_vdd::is_windows_vdd_driver_active(virt_cnt, usable_mtt_adapters);
     let can_silent_install =
         is_process_elevated_win32() || crate::win_service::is_uac_bridge_available_fast();
     let driver_name = if probe.wudf_registered || probe.pipe_reachable {
@@ -6188,6 +6189,7 @@ pub fn virtual_display_host_status() -> super::VirtualDisplayHostStatus {
         real_phys_cnt,
         virt_cnt,
         mtt_adapter_count,
+        usable_mtt_adapters,
     );
 
     super::VirtualDisplayHostStatus {
@@ -6731,11 +6733,13 @@ fn create_virtual_display_internal(
         }
         if pass == 1 {
             let mtt_adapter_count = crate::win_vdd::count_mtt_display_adapters();
+            let usable_mtt_adapters = crate::win_vdd::count_usable_mtt_display_adapters();
             match crate::win_vdd::decide_vdd_create_pass1_action(
                 allow_auto_install,
                 provisioned_mtt,
                 attempted_provision_mtt,
                 mtt_adapter_count,
+                usable_mtt_adapters,
                 attempted_zero_output_recovery,
             ) {
                 crate::win_vdd::VddCreatePass1Action::Abort => break,
@@ -6760,7 +6764,7 @@ fn create_virtual_display_internal(
                         kuku_proto::DiagLevel::Info,
                         "win.vdd",
                         &format!(
-                            "create_virtual_display phase=pass1_zero_output_recovery driver_variant={target_driver_variant} elapsed_ms={} total_elapsed_ms={} recovered_mtt_adapters={recovered_count}",
+                            "create_virtual_display phase=pass1_zero_output_recovery driver_variant={target_driver_variant} elapsed_ms={} total_elapsed_ms={} mtt_adapter_count={mtt_adapter_count} usable_mtt_adapters={usable_mtt_adapters} recovered_usable_mtt_adapters={recovered_count}",
                             pass1_rec_start.elapsed().as_millis(),
                             started_at.elapsed().as_millis(),
                         ),
@@ -6963,9 +6967,10 @@ fn create_virtual_display_internal(
     dump_win_display_adapters_for_diag("no_idle_output_after_init");
     let probe = crate::win_vdd::probe_windows_vdd_environment();
     let mtt_count = crate::win_vdd::count_mtt_display_adapters();
-    if mtt_count == 0 && crate::win_vdd::is_windows_10_build(probe.os_build) {
+    let usable_mtt_count = crate::win_vdd::count_usable_mtt_display_adapters();
+    if usable_mtt_count == 0 && crate::win_vdd::is_windows_10_build(probe.os_build) {
         return Err(format!(
-            "VIRTUAL_DISPLAY_WIN10_ADAPTER_INIT_FAILED: no idle Windows virtual display output found after driver initialization (Windows 10 build {}, driver_variant={}, iddcx_present={}, pipe_reachable={}, MttVDD {} adapter init rejected)",
+            "VIRTUAL_DISPLAY_WIN10_ADAPTER_INIT_FAILED: no usable Windows virtual display output found after driver initialization (Windows 10 build {}, driver_variant={}, iddcx_present={}, pipe_reachable={}, mtt_adapter_count={mtt_count}, usable_mtt_adapters={usable_mtt_count}, MttVDD {} adapter init rejected)",
             probe.os_build,
             probe.driver_variant.slug(),
             probe.iddcx_present,

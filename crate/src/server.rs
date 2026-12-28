@@ -11245,6 +11245,7 @@ async fn serve_krp_ws_stream(
                         if !did_subscribe_stream {
                             qos.reset_for_link(mask_outbound);
                             qos.set_link_profile(link_profile);
+                            qos.set_overlay_peer(peer_ip.is_some_and(crate::is_overlay_ip));
                             qos.set_relay_session_cap_kbps(relay_session_cap_kbps);
                             qos.set_data_saver(Some(saved_data_saver));
                             qos.force_keyframe = true;
@@ -17352,6 +17353,7 @@ async fn handle_rpc_text(
                     *explicit_input_target = None;
                     let is_same_session_target_switch = subscribed_target.is_some();
                     let saved_profile = qos.link_profile();
+                    let saved_overlay_peer = qos.is_overlay_peer;
                     let saved_origin_lan = qos.origin_is_lan_direct;
                     let saved_relay_cap = qos.relay_session_cap_kbps();
                     let saved_data_saver = qos.is_data_saver();
@@ -17363,6 +17365,7 @@ async fn handle_rpc_text(
                             QosLinkProfile::WanP2pDirect | QosLinkProfile::OfficialRelay
                         ));
                         qos.set_link_profile(saved_profile);
+                        qos.set_overlay_peer(saved_overlay_peer);
                         if saved_origin_lan {
                             qos.origin_is_lan_direct = true;
                         }
@@ -21713,6 +21716,79 @@ impl SlidingMinRttEstimator {
 /// Per-sequence BBR metadata: `(prior_delivered_bytes, prior_delivered_at, prior_sent_at, is_app_limited, frame_bits)`.
 type BbrInFlightMeta = (u64, Option<Instant>, Option<Instant>, bool, f64);
 
+/// Pacing parameters for SD-WAN / virtual-TUN overlay peers (EasyTier / Tailscale / ZeroTier)
+/// vs direct WAN P2P peers during cold-start slow-start and congestion recovery (`fb_df9c2f06`).
+///
+/// Prevents a fresh 60fps + 7.5–47 Mbps + 20-frame/2 MiB burst from overflowing userspace TUN
+/// buffers (e.g. EasyTier Wintun) and triggering the 2.5s mid-session UDP stall timer, while
+/// preserving crisp `>= 4.0 Mbps` desktop clarity and unlocking full bandwidth once proven.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlaySlowStartPacing {
+    pub initial_seed_bps: u32,
+    pub initial_fps_cap: Option<u32>,
+    pub max_in_flight_frames_cap: Option<usize>,
+    pub max_in_flight_bytes_cap: Option<usize>,
+    pub slow_start_growth_factor: f64,
+    pub slow_start_probe_interval_ms: u64,
+    pub slow_start_min_acks: u64,
+    pub ramp_fps_cap: Option<u32>,
+    pub fps_ramp_max_step: u32,
+}
+
+pub fn compute_overlay_slow_start_pacing(
+    is_overlay_peer: bool,
+    udp_active: bool,
+    fps_cap: u32,
+    ack_count: u64,
+    in_slow_start: bool,
+    in_active_congestion: bool,
+) -> OverlaySlowStartPacing {
+    let clamped_cap = fps_cap.clamp(1, 144);
+    if !is_overlay_peer {
+        return OverlaySlowStartPacing {
+            initial_seed_bps: if udp_active { 7_500_000 } else { 4_500_000 },
+            initial_fps_cap: None,
+            max_in_flight_frames_cap: None,
+            max_in_flight_bytes_cap: None,
+            slow_start_growth_factor: 1.85,
+            slow_start_probe_interval_ms: 250,
+            slow_start_min_acks: 0,
+            ramp_fps_cap: None,
+            fps_ramp_max_step: 6,
+        };
+    }
+    let max_in_flight_frames_cap = if ack_count < 4 {
+        Some(4)
+    } else if ack_count < 8 || in_slow_start || in_active_congestion {
+        Some(6)
+    } else {
+        None
+    };
+    let max_in_flight_bytes_cap = if ack_count < 4 || in_active_congestion {
+        Some(384 * 1024)
+    } else if ack_count < 8 || in_slow_start {
+        Some(640 * 1024)
+    } else {
+        None
+    };
+    let ramp_fps_cap = if ack_count < 8 || in_slow_start {
+        Some(30.min(clamped_cap))
+    } else {
+        None
+    };
+    OverlaySlowStartPacing {
+        initial_seed_bps: if udp_active { 5_000_000 } else { 4_000_000 },
+        initial_fps_cap: Some(clamped_cap.min(30)),
+        max_in_flight_frames_cap,
+        max_in_flight_bytes_cap,
+        slow_start_growth_factor: 1.25,
+        slow_start_probe_interval_ms: 500,
+        slow_start_min_acks: 4,
+        ramp_fps_cap,
+        fps_ramp_max_step: 4,
+    }
+}
+
 /// Dynamic Balance QoS v3 closed-loop congestion, delivery-rate (`BtlBw`), BDP window,
 /// 4-tier link profile, 2D Clarity × FPS `BPP` frontier, and Data Saver controller (`docs/27`).
 #[derive(Debug)]
@@ -22738,8 +22814,10 @@ impl VideoQosController {
         self.sync_ratio_from_target_bps();
     }
 
-    /// Arms Frame-0 slow-start for `WanP2pDirect` / overlay mesh sessions (`7.5 Mbps` over UDP,
-    /// `4.5 Mbps` over TCP) while preserving native viewport-matched resolution.
+    /// Arms Frame-0 slow-start for `WanP2pDirect` / overlay mesh sessions (`7.5 Mbps` over UDP /
+    /// `4.5 Mbps` over TCP for direct WAN P2P; gentler `5.0 Mbps` UDP / `4.0 Mbps` TCP + `<=30fps`
+    /// start for virtual-TUN overlays like EasyTier to prevent 2.5s TUN stall) while preserving
+    /// native viewport-matched resolution (`fb_df9c2f06`).
     pub fn arm_wan_p2p_or_overlay_slow_start(&mut self, udp_active: bool) {
         if self.link_profile != QosLinkProfile::WanP2pDirect
             || self.preset != StreamQualityPreset::Auto
@@ -22747,11 +22825,22 @@ impl VideoQosController {
         {
             return;
         }
-        let seed_bps: f64 = if udp_active { 7_500_000.0 } else { 4_500_000.0 };
+        let pacing = compute_overlay_slow_start_pacing(
+            self.is_overlay_peer,
+            udp_active,
+            self.fps_cap,
+            self.ack_count,
+            true,
+            self.in_active_congestion,
+        );
+        let seed_bps = f64::from(pacing.initial_seed_bps);
         self.in_slow_start = true;
         self.has_live_rate_control = true;
         self.target_bps = seed_bps.min(self.auto_link_ceil_bps()).max(220_000.0);
         self.auto_res_cap_px = Self::default_res_cap_for_profile(self.link_profile, false);
+        if let Some(init_fps_cap) = pacing.initial_fps_cap {
+            self.current_fps = self.current_fps.min(init_fps_cap).max(1);
+        }
         self.sync_ratio_from_target_bps();
     }
 
@@ -23215,13 +23304,27 @@ impl VideoQosController {
                 QosLinkProfile::OfficialRelay => 16,
             };
             let bdp_frames = ((rtt_ms / frame_ms).ceil() as usize + 4).clamp(4, max_frames);
-            match self.quality_tier {
+            let tier_frames = match self.quality_tier {
                 0 | 1 => bdp_frames.max(6),
                 2 => bdp_frames.min(12),
                 3 => bdp_frames.min(8),
                 4 => bdp_frames.min(6),
                 _ => 4,
+            };
+            if self.is_overlay_peer && self.link_profile == QosLinkProfile::WanP2pDirect {
+                let pacing = compute_overlay_slow_start_pacing(
+                    true,
+                    !self.tcp_video_active,
+                    self.fps_cap,
+                    self.ack_count,
+                    self.in_slow_start,
+                    self.in_active_congestion,
+                );
+                if let Some(cap) = pacing.max_in_flight_frames_cap {
+                    return tier_frames.min(cap);
+                }
             }
+            tier_frames
         } else {
             match self.quality_tier {
                 0 | 1 => 5,
@@ -23245,7 +23348,7 @@ impl VideoQosController {
             self.link_profile,
             QosLinkProfile::PrivateCloudRelay | QosLinkProfile::OfficialRelay
         );
-        let max_bytes = if is_relay && est_bps <= 8_000_000.0 {
+        let mut max_bytes = if is_relay && est_bps <= 8_000_000.0 {
             // Tight narrowband relay ceiling (96 KiB..512 KiB) so 3M–5M pipes never queue seconds of video.
             512.0 * 1024.0
         } else if self.link_profile == QosLinkProfile::PrivateCloudRelay
@@ -23264,6 +23367,19 @@ impl VideoQosController {
             };
             (link_floor_kb * 1024) as f64
         };
+        if self.is_overlay_peer && self.link_profile == QosLinkProfile::WanP2pDirect {
+            let pacing = compute_overlay_slow_start_pacing(
+                true,
+                !self.tcp_video_active,
+                self.fps_cap,
+                self.ack_count,
+                self.in_slow_start,
+                self.in_active_congestion,
+            );
+            if let Some(cap_bytes) = pacing.max_in_flight_bytes_cap {
+                max_bytes = max_bytes.min(cap_bytes as f64);
+            }
+        }
         let (floor_bytes, headroom_bytes) = if is_relay && est_bps <= 8_000_000.0 {
             (98_304.0, 65_536.0)
         } else {
@@ -24447,28 +24563,44 @@ impl VideoQosController {
                     self.has_saturated_btl_bw = false;
                     self.ratio_good_samples = 0;
                 }
-                // Rapid exponential slow-start ramp-up (`1.85x / 250ms`) on clean non-app-limited relay ACKs:
-                // keeps 3M–5M Frame-0 instant (~150ms) and prevents tiny typing P-frames from rocketing
-                // `target_bps` to 100 Mbps while reaching 45–100 Mbps in ~1.2s on active fast relays!
+                // Rapid exponential slow-start ramp-up (`1.85x / 250ms`) on clean non-app-limited
+                // relay/direct ACKs, with gentler `1.25x / 500ms` (after >=4 clean ACKs) on
+                // virtual-TUN overlay peers (EasyTier/Tailscale) so TUN queues never overflow
+                // into a 2.5s UDP stall (`fb_df9c2f06`).
+                let overlay_pacing = compute_overlay_slow_start_pacing(
+                    self.is_overlay_peer,
+                    !self.tcp_video_active,
+                    self.fps_cap,
+                    self.ack_count,
+                    self.in_slow_start,
+                    self.in_active_congestion,
+                );
                 let slow_start_ramp = allow_upward_probe
                     && self.in_slow_start
                     && !self.data_saver
+                    && self.ack_count >= overlay_pacing.slow_start_min_acks
+                    && (!self.is_overlay_peer
+                        || (!ack.has_udp_loss_hint() && !ack.has_fec_recovered()))
                     && (!frame_app_limited || acked_bytes >= 16_384)
                     && queue_delay_ms < 18.0
                     && render_bloat_ms < 25.0
-                    && self
-                        .last_probe_at
-                        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(250));
+                    && self.last_probe_at.is_none_or(|t| {
+                        now.saturating_duration_since(t)
+                            >= Duration::from_millis(overlay_pacing.slow_start_probe_interval_ms)
+                    });
                 if slow_start_ramp {
                     self.ensure_live_rate_control();
                     let link_ceil = self.auto_link_ceil_bps();
-                    let next_bps = (self.target_bps * 1.85).min(link_ceil);
+                    let next_bps =
+                        (self.target_bps * overlay_pacing.slow_start_growth_factor).min(link_ceil);
                     if next_bps > self.target_bps + 1_000.0 {
                         self.target_bps = next_bps;
                         self.sync_ratio_from_target_bps();
                         stepped_up = true;
                     }
-                    if self.target_bps >= link_ceil * 0.96 {
+                    if self.target_bps >= link_ceil * 0.96
+                        || (self.is_overlay_peer && self.ack_count >= 12)
+                    {
                         self.in_slow_start = false;
                     }
                     self.last_probe_at = Some(now);
@@ -24481,12 +24613,14 @@ impl VideoQosController {
                 } else {
                     3_500_000.0
                 };
+                let overlay_slow_start_hold = self.is_overlay_peer && self.in_slow_start;
                 let empty_pipe_recovery = !self.data_saver
+                    && !overlay_slow_start_hold
                     && self.has_live_rate_control
                     && self.target_bps < empty_pipe_ceiling
                     && eff_queue_ms < 10.0
                     && delay_gradient_ms <= 0.3;
-                if !frame_app_limited || dynamic_screen || empty_pipe_recovery {
+                if !overlay_slow_start_hold && (!frame_app_limited || dynamic_screen || empty_pipe_recovery) {
                     self.ensure_live_rate_control();
                     let link_ceil = self.auto_link_ceil_bps();
                     let fast_profile = matches!(
@@ -24825,7 +24959,22 @@ impl VideoQosController {
                 || (self.preset == StreamQualityPreset::Auto
                     && self.current_fps > bpp_fps_ceil.saturating_add(4));
 
-            if need_fps_throttle {
+            let overlay_fps_pacing = compute_overlay_slow_start_pacing(
+                self.is_overlay_peer,
+                !self.tcp_video_active,
+                eff_cap,
+                self.ack_count,
+                self.in_slow_start,
+                self.in_active_congestion,
+            );
+            if self.is_overlay_peer && is_live_udp_loss && self.current_fps > 30 {
+                // Immediately damp overlay FPS to <= 30 on live UDP loss so fragmented video bursts
+                // drain out of the EasyTier/TUN queue instead of triggering a 2.5s UDP stall.
+                self.current_fps = 30.min(eff_cap).max(interactive_floor);
+                self.last_fps_cut_at = Some(now);
+                self.fps_bad_samples = 0;
+                self.quick_increase_fps_count = 0;
+            } else if need_fps_throttle {
                 self.quick_increase_fps_count = 0;
                 self.fps_bad_samples = self.fps_bad_samples.saturating_add(1);
                 let fps_cut_ok = self
@@ -24868,7 +25017,7 @@ impl VideoQosController {
             } else if queue_delay_ms < 35.0 && !self.in_active_congestion {
                 self.fps_bad_samples = 0;
                 if allow_upward_probe {
-                    let ramp_ceil = if is_smooth {
+                    let mut ramp_ceil = if is_smooth {
                         eff_cap
                     } else if self.link_profile == QosLinkProfile::OfficialRelay
                         && cur_bps < 12_000_000.0
@@ -24877,10 +25026,13 @@ impl VideoQosController {
                     } else {
                         bpp_fps_ceil
                     };
+                    if let Some(overlay_cap) = overlay_fps_pacing.ramp_fps_cap {
+                        ramp_ceil = ramp_ceil.min(overlay_cap);
+                    }
                     if self.current_fps < ramp_ceil {
                         let max_step = match self.link_profile {
                             QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay => 12,
-                            _ => 6,
+                            _ => overlay_fps_pacing.fps_ramp_max_step,
                         };
                         let step = (ramp_ceil - self.current_fps).min(max_step);
                         self.current_fps = (self.current_fps + step).min(eff_cap);
@@ -39205,6 +39357,76 @@ mod tests {
             tcp_q.auto_res_cap_px,
             VideoQosController::default_res_cap_for_profile(QosLinkProfile::WanP2pDirect, false)
         );
+
+        // EasyTier / overlay peer (`is_overlay_peer = true`) uses gentler slow-start (`5.0 Mbps`
+        // UDP / `4.0 Mbps` TCP, `<= 30fps` initial cap, tight in-flight window `<= 4` frames /
+        // `<= 384 KiB` on cold start) so 60fps bursts don't overflow TUN queues into 2.5s UDP stall
+        // while keeping crisp `>= 4.0 Mbps` desktop clarity (`fb_df9c2f06`).
+        let mut ov_q = VideoQosController::new_for_link(false);
+        ov_q.set_link_profile(QosLinkProfile::WanP2pDirect);
+        ov_q.set_overlay_peer(true);
+        ov_q.set_h264_mode(true);
+        ov_q.set_fps_cap(60);
+        ov_q.update_source_resolution(1920, 1020);
+        ov_q.peer_supports_ack = true;
+        ov_q.seed_initial_rtt_ms(22);
+        ov_q.arm_wan_p2p_or_overlay_slow_start(true);
+        assert!(ov_q.in_slow_start);
+        assert!((ov_q.target_bps - 5_000_000.0).abs() < 1.0);
+        assert_eq!(ov_q.current_fps, 30, "overlay cold start must start at <= 30fps");
+        assert!(ov_q.max_in_flight_wan() <= 4);
+        assert!(ov_q.max_in_flight_wan_bytes() <= 384 * 1024);
+        assert!(
+            ov_q.target_h264_bitrate_bps(false, false, false) >= 4_000_000,
+            "overlay slow-start must preserve >= 4.0 Mbps H.264 desktop clarity floor"
+        );
+
+        // First 3 clean ACKs must NOT rocket target_bps to 14-47 Mbps or jump straight to 60fps.
+        let t0 = Instant::now();
+        for seq in 1..=3u32 {
+            let sent = t0 + Duration::from_millis(u64::from(seq) * 33);
+            ov_q.record_sent_with_backpressure(seq, 32 * 1024, Duration::ZERO, sent);
+            ov_q.on_ack(
+                VideoFrameAck {
+                    acked_seq: seq,
+                    flags: 0,
+                    render_delay_ms: 8,
+                    ..Default::default()
+                },
+                sent + Duration::from_millis(22),
+            );
+        }
+        assert!(
+            ov_q.target_bps <= 6_500_000.0,
+            "overlay must not exponentially explode bitrate on first 3 ACKs, got {}",
+            ov_q.target_bps
+        );
+        assert!(
+            ov_q.current_fps <= 30,
+            "overlay must hold <= 30fps until >= 8 ACKs confirm tunnel stability, got {}",
+            ov_q.current_fps
+        );
+
+        // Live UDP loss on an overlay peer running >30fps immediately damps FPS back to <=30.
+        ov_q.in_slow_start = false;
+        ov_q.ack_count = 16;
+        ov_q.current_fps = 60;
+        let t_loss = t0 + Duration::from_secs(2);
+        ov_q.record_sent_with_backpressure(20, 24 * 1024, Duration::ZERO, t_loss);
+        ov_q.on_ack(
+            VideoFrameAck {
+                acked_seq: 20,
+                flags: kuku_proto::VIDEO_ACK_FLAG_UDP_LOSS_HINT,
+                render_delay_ms: 10,
+                ..Default::default()
+            },
+            t_loss + Duration::from_millis(25),
+        );
+        assert!(
+            ov_q.current_fps <= 30,
+            "overlay live UDP loss must immediately damp 60fps -> <=30fps, got {}",
+            ov_q.current_fps
+        );
     }
 
     #[test]
@@ -40250,5 +40472,98 @@ mod tests {
             "sustained 5ms RTT must restore LanDirect from WanP2pDirect"
         );
         assert_eq!(qos.auto_res_cap_px, 0);
+    }
+
+    #[test]
+    fn bug_d02_01_02_04_08_and_cr_10_qos_invariants_and_exhaustive_clamp_zero_panic() {
+        // BUG-D02-01: Non-data-saver mode with YUV 4:4:4 on OfficialRelay bypasses 1080p downscale.
+        let mut qos_444 = VideoQosController::new_for_link(true);
+        qos_444.set_native_source_resolution(3120, 2080);
+        qos_444.set_want_yuv444(Some(true));
+        let max_h_444 = qos_444.target_max_height_for_link_yuv444(0, false, true, false, true, true);
+        assert!(
+            max_h_444 == 0 || max_h_444 >= 2080,
+            "BUG-D02-01 regression: YUV 4:4:4 must bypass 1080p relay downscale (got {max_h_444})"
+        );
+
+        // BUG-D02-02: Low-RTT EasyTier/Tailscale overlay peer (RTT < 20ms) is not pinned to 2Mbps.
+        let mut qos_overlay = VideoQosController::new_for_link(false);
+        qos_overlay.set_link_profile(QosLinkProfile::WanP2pDirect);
+        qos_overlay.set_overlay_peer(true);
+        qos_overlay.peer_supports_ack = true;
+        qos_overlay.seed_initial_rtt_ms(12);
+        qos_overlay.set_native_source_resolution(2560, 1440);
+        let overlay_bps = qos_overlay.target_h264_bitrate_bps(false, false, false);
+        assert!(
+            overlay_bps > 2_500_000,
+            "BUG-D02-02 regression: low-RTT overlay peer must not be throttled to 2Mbps (got {overlay_bps})"
+        );
+
+        // BUG-D02-04: Custom user bitrate cap is strictly enforced as min(manual, local_override).
+        let mut qos_cap = VideoQosController::new_for_link(false);
+        qos_cap.manual_bitrate_bps = Some(8_000_000);
+        let ov = crate::net_profile::LocalNetworkProfileOverride {
+            lan_auto_bitrate_kbps: Some(4_000),
+            wan_p2p_auto_bitrate_kbps: Some(6_000),
+            relay_auto_bitrate_kbps: Some(3_000),
+        };
+        assert_eq!(
+            qos_cap.effective_user_bitrate_cap_bps_for_profile_with_override(
+                QosLinkProfile::LanDirect,
+                &ov
+            ),
+            Some(4_000_000)
+        );
+        assert_eq!(
+            qos_cap.effective_user_bitrate_cap_bps_for_profile_with_override(
+                QosLinkProfile::WanP2pDirect,
+                &ov
+            ),
+            Some(6_000_000)
+        );
+        assert_eq!(
+            qos_cap.effective_user_bitrate_cap_bps_for_profile_with_override(
+                QosLinkProfile::OfficialRelay,
+                &ov
+            ),
+            Some(3_000_000)
+        );
+
+        // BUG-D02-08: High-refresh 120fps / 144fps LAN stream is never hardcoded down to 60fps.
+        let mut qos_hfr = VideoQosController::new_for_link(false);
+        qos_hfr.set_fps_cap(144);
+        let eff_144 = qos_hfr.effective_stream_fps(144, false);
+        assert!(
+            eff_144 >= 120,
+            "BUG-D02-08 regression: 144Hz LAN stream must not be capped at 60fps (got {eff_144})"
+        );
+
+        // BUG-CR-10: Exhaustive boundary sweep across extreme dimensions, FPS, and bitrate caps
+        // must never trigger `clamp(min, max)` panic with `min > max`.
+        for &(w, h) in &[
+            (0u32, 0u32),
+            (1, 1),
+            (64, 64),
+            (1366, 768),
+            (1920, 1020),
+            (3840, 2160),
+            (7680, 4320),
+        ] {
+            for &fps in &[0u32, 1, 6, 30, 60, 120, 144, 240] {
+                for &is_relay in &[false, true] {
+                    let mut q = VideoQosController::new_for_link(is_relay);
+                    q.set_native_source_resolution(w, h);
+                    q.set_fps_cap(fps);
+                    for &cap_kbps in &[None, Some(0u32), Some(1), Some(500), Some(u32::MAX)] {
+                        q.set_relay_session_cap_kbps(cap_kbps);
+                        let (qp_min, qp_max) = q.h264_qp_bounds();
+                        assert!(qp_min <= qp_max && qp_max <= 51);
+                        let _ = q.target_h264_bitrate_bps(is_relay, !is_relay, false);
+                        let _ = q.target_h264_bitrate_bps(is_relay, !is_relay, true);
+                        let _ = q.effective_stream_fps(fps, is_relay);
+                    }
+                }
+            }
+        }
     }
 }

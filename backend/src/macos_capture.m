@@ -8,6 +8,8 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
+#import <IOKit/ps/IOPowerSources.h>
+#import <IOKit/ps/IOPSKeys.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
@@ -7901,6 +7903,26 @@ void kuku_macos_sync_power_assertion(int listening, int active_controllers) {
     } else if (desiredTier < 2 && prevTier >= 2) {
         kuku_macos_release_wake_assertion();
     }
+}
+
+int kuku_macos_is_on_ac_power(void) {
+    CFTypeRef info = IOPSCopyPowerSourcesInfo();
+    if (info == NULL) {
+        return 1;
+    }
+    CFArrayRef list = IOPSCopyPowerSourcesList(info);
+    if (list == NULL || CFArrayGetCount(list) == 0) {
+        if (list != NULL) {
+            CFRelease(list);
+        }
+        CFRelease(info);
+        return 1;
+    }
+    CFStringRef type = IOPSGetProvidingPowerSourceType(info);
+    int on_ac = (type != NULL && CFEqual(type, CFSTR(kIOPMACPowerKey))) ? 1 : 0;
+    CFRelease(list);
+    CFRelease(info);
+    return on_ac;
 }
 
 void kuku_macos_install_power_sleep_observer(

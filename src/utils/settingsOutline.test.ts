@@ -58,6 +58,7 @@ void describe("Clean Core 4-tab settings outline", () => {
     assert.deepEqual(CLEAN_CORE_SETTINGS_MENUS, [
       "general",
       "display",
+      "private_net",
       "security",
       "account",
     ]);
@@ -86,7 +87,6 @@ void describe("Clean Core 4-tab settings outline", () => {
         "sec-display-codec",
         "sec-general-network-profile",
         "sec-general-labs",
-        "sec-net-connection",
       ]
     );
     assert.deepEqual(
@@ -158,7 +158,7 @@ void describe("Clean Core 4-tab settings outline", () => {
   });
 
   void it("normalizes legacy 8-tab section deep-links into clean-core tabs", () => {
-    assert.equal(normalizeCleanSettingsMenu("private_net", false), "display");
+    assert.equal(normalizeCleanSettingsMenu("private_net", false), "private_net");
     assert.equal(normalizeCleanSettingsMenu("permissions", false), "security");
     assert.equal(normalizeCleanSettingsMenu("about", false), "account");
     assert.equal(normalizeCleanSettingsMenu("shortcuts", false), "general");
@@ -170,7 +170,7 @@ void describe("Clean Core 4-tab settings outline", () => {
   void it("returns clean-core disclosure id for private net", () => {
     assert.deepEqual(
       getPrivateNetDisclosureIds({ isWebRuntime: false, agentSupported: true }),
-      ["sec-net-connection"]
+      ["sec-net-relay", "sec-net-proxy", "sec-net-qos", "sec-net-p2p"]
     );
   });
 
@@ -359,7 +359,7 @@ void describe("searchSettingsCatalog", () => {
     assert.ok(lockHits.some((r) => r.id === "sec-sec-app-lock"));
 
     const netHits = searchSettingsCatalog("relay", desktopNativeFlags, t);
-    assert.ok(netHits.some((r) => r.id === "sec-net-connection"));
+    assert.ok(netHits.some((r) => r.id === "sec-net-relay"));
 
     const totpHits = searchSettingsCatalog("TOTP", desktopNativeFlags, t);
     assert.ok(totpHits.some((r) => r.id === "sec-sec-host-totp"));
