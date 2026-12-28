@@ -3215,7 +3215,7 @@ dependencies = [
 [[package]]
 name = "kuku-gfx"
 version = "0.1.9"
-source = "git+https://github.com/kukuvm/kuku-gfx.git?branch=main#4902497e81f38818476c8a82e291a79f45f93466"
+source = "git+https://github.com/kukuvm/kuku-gfx.git?branch=main#967a5db0c996425e85c026089b711728b07e060f"
 dependencies = [
  "lz4_flex",
 ]

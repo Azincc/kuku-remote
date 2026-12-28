@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 
 use kuku_remote_backend::frame_ws::{FrameWsTicketStore, spawn_frame_ws_server};
 use kuku_remote_backend::ota_rollback::{
-    clear_suppressed_version, confirm_app_boot_healthy, get_ota_rollback_status,
-    is_version_suppressed, record_suppressed_version, record_ui_hot_update_tx,
+    OtaRollbackState, clear_suppressed_version, confirm_app_boot_healthy, get_ota_rollback_status,
+    is_version_suppressed, record_suppressed_version, record_ui_hot_update_tx, rollback_root_dir,
 };
 use kuku_remote_backend::ota_updater::sweep_stale_ota_artifacts_in_dirs;
 use kuku_remote_backend::thread_guard::OrderedShutdownCoordinator;
@@ -110,15 +110,41 @@ fn bug_cr_07_ordered_shutdown_executes_hooks_in_priority_order_and_is_idempotent
 fn bug_d07_01_03_and_d10_03_ota_rollback_suppression_and_healthy_confirmation() {
     let dir = temp_dir("ota-rollback");
 
-    // Suppressing a bad rolled-back version prevents infinite update->rollback loops.
+    // Suppressing a bad rolled-back version prevents infinite update->rollback loops
+    // when Split OTA is enabled; in community builds (`KUKU_COMMUNITY_BUILD=1`), Split OTA is
+    // disabled (`split_ota_enabled() == false`) while `state.json` still persists suppression.
     assert!(!is_version_suppressed(&dir, "0.1.9.041"));
     record_suppressed_version(&dir, "0.1.9.041", "watchdog_8s_timeout");
+    let persisted: OtaRollbackState = serde_json::from_str(
+        &fs::read_to_string(rollback_root_dir(&dir).join("state.json"))
+            .expect("read persisted ota_rollback state.json"),
+    )
+    .expect("parse persisted ota_rollback state.json");
     assert!(
+        persisted
+            .suppressed_versions
+            .iter()
+            .any(|e| e.version == "0.1.9.041"),
+        "BUG-D07-01 regression: rolled-back version must be persisted in ota_rollback/state.json"
+    );
+    assert_eq!(
         is_version_suppressed(&dir, "0.1.9.041"),
-        "BUG-D07-01 regression: rolled-back version must stay suppressed"
+        kuku_remote_backend::ota_updater::split_ota_enabled(),
+        "BUG-D07-01 regression: rolled-back version must stay suppressed whenever Split OTA is enabled"
     );
     clear_suppressed_version(&dir, "0.1.9.041");
     assert!(!is_version_suppressed(&dir, "0.1.9.041"));
+    let cleared: OtaRollbackState = serde_json::from_str(
+        &fs::read_to_string(rollback_root_dir(&dir).join("state.json"))
+            .expect("read cleared ota_rollback state.json"),
+    )
+    .expect("parse cleared ota_rollback state.json");
+    assert!(
+        !cleared
+            .suppressed_versions
+            .iter()
+            .any(|e| e.version == "0.1.9.041")
+    );
 
     // Recording a UI hot-update transaction targeting the running version with allow_rollback=true
     // exposes rollback eligibility (`can_rollback == true`) and confirms clean health cleanly.
