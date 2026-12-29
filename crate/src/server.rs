@@ -1879,6 +1879,14 @@ fn classify_krp_input_activity(pkt: &KrpInputPacket) -> (&'static str, bool) {
     }
 }
 
+fn is_primary_pointer_drag(pkt: &KrpInputPacket, prev_buttons: u8) -> bool {
+    matches!(
+        pkt,
+        KrpInputPacket::PointerMouse { relative: false, buttons, .. }
+            if *buttons & prev_buttons & 1 != 0
+    )
+}
+
 #[inline]
 fn update_hover_state_for_input_ack(pkt: &KrpInputPacket, prev_buttons: &mut u8) -> bool {
     match pkt {
@@ -1941,6 +1949,7 @@ fn should_send_input_ack(
 #[allow(clippy::too_many_arguments)]
 fn dispatch_resolved_input_with_ack(
     backend: &Arc<dyn RemoteHostBackend>,
+    stream_hub: &SharedStreamHub,
     session_id: &str,
     tid: &str,
     pkt: KrpInputPacket,
@@ -1970,10 +1979,20 @@ fn dispatch_resolved_input_with_ack(
     *last_user_input_at = now_in;
     *next_frame_at = tokio::time::Instant::now();
     let wake_fps = qos.effective_stream_fps(target_stream_fps, mask_outbound || !is_lan);
+    let dragging = is_primary_pointer_drag(&pkt, *last_pointer_buttons);
     let pure_hover = update_hover_state_for_input_ack(&pkt, last_pointer_buttons);
     let dispatch_t0 = Instant::now();
     let dispatch_res = backend.dispatch_input(tid, pkt);
     let native_tenths_ms = duration_to_tenths_ms(dispatch_t0.elapsed());
+    // A later move can refresh the hint if the encoder owns the lock. Never block input on it.
+    if dragging
+        && dispatch_res.is_ok()
+        && let Ok(mut targets) = stream_hub.targets.try_lock()
+        && let Some(st) = targets.get_mut(tid)
+        && st.subscribers.len() == 1
+    {
+        st.last_drag_at = Some(now_in);
+    }
     backend.wake_capture(tid, wake_fps);
     if should_emit_input_ack_for_hover(
         pure_hover,
@@ -4335,6 +4354,7 @@ fn process_inbound_video_ack(
     ack: VideoFrameAck,
     from_tcp: bool,
     is_relay: bool,
+    allow_reliable_udp_demote: bool,
     single_stream_direct_tcp: bool,
     now_ack: Instant,
     session_epoch: Instant,
@@ -4379,7 +4399,9 @@ fn process_inbound_video_ack(
     }
     let mut triggered_demote = false;
     let mut demote_diag: Option<(&'static str, u8, u64)> = None;
-    let explicit_client_demote = ack.requests_udp_demote();
+    // On udp:// the writer cannot switch video to the reliable control stream. Apply that
+    // policy to all ACK sources, while still passing loss and PLI feedback to qos.on_ack.
+    let explicit_client_demote = allow_reliable_udp_demote && ack.requests_udp_demote();
     let has_sent_udp_video =
         first_udp_seq > 0 || any_udp_frame_acked.load(std::sync::atomic::Ordering::Relaxed);
     if explicit_client_demote {
@@ -4420,7 +4442,11 @@ fn process_inbound_video_ack(
             demote_diag = Some(("explicit_client_demote", next_strikes, cooldown.as_secs()));
             triggered_demote = true;
         }
-    } else if ack.requests_keyframe() && ack.has_udp_loss_hint() && has_sent_udp_video {
+    } else if allow_reliable_udp_demote
+        && ack.requests_keyframe()
+        && ack.has_udp_loss_hint()
+        && has_sent_udp_video
+    {
         relay_udp_qos_health.healthy_since = None;
         let is_dup = last_loss_pli_dedup.check_and_record(from_tcp, now_ack);
         if !is_dup {
@@ -4454,7 +4480,8 @@ fn process_inbound_video_ack(
                 triggered_demote = true;
             }
         }
-    } else if any_udp_frame_acked.load(std::sync::atomic::Ordering::Relaxed)
+    } else if allow_reliable_udp_demote
+        && any_udp_frame_acked.load(std::sync::atomic::Ordering::Relaxed)
         && relay_udp_qos_health.record_ack_for_link(&ack, is_relay, now_ack)
     {
         udp_loss_pli_window.1 = 0;
@@ -5058,6 +5085,7 @@ struct TargetSharedStreamState {
     sw_capture_max_h_override: Option<u32>,
     sw_capture_fps_override: Option<u32>,
     shared_ring: std::collections::VecDeque<SharedEncodedVideoUnit>,
+    last_drag_at: Option<Instant>,
     next_out_seq: u32,
     force_keyframe: bool,
     kf_request_epoch: u64,
@@ -5066,6 +5094,19 @@ struct TargetSharedStreamState {
     last_hw_kf_req_at: Option<Instant>,
     sw_h264_failed: bool,
     worker_running: bool,
+}
+
+// Pause production early during a drag. Let queued P-frames drain in order, then sample
+// the latest capture. The short tail covers the final window position after mouse-up.
+fn should_defer_drag_encode(
+    last_drag_at: Option<Instant>,
+    now: Instant,
+    subscribers: usize,
+    unconsumed: usize,
+) -> bool {
+    subscribers == 1
+        && unconsumed >= 2
+        && last_drag_at.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(150))
 }
 
 impl TargetSharedStreamState {
@@ -5873,6 +5914,7 @@ impl SharedStreamHub {
                     .last_hw_kf_req_at
                     .is_some_and(|t| t.elapsed() < Duration::from_millis(120));
             if is_new_sub {
+                st.last_drag_at = None;
                 st.subscriber_seqs.entry(session_id.to_owned()).or_insert(0);
             }
             if is_new_sub && !st.worker_running {
@@ -6454,7 +6496,17 @@ impl SharedStreamHub {
                                 .filter(|p| !matches!(p, kuku_proto::PreferredVideoCodec::Auto))
                         })
                         .unwrap_or(kuku_proto::PreferredVideoCodec::Auto);
-                    let eff_backlog = if force_kf { 0 } else { ring_backlog };
+                    // Keep the 180 ms stall watchdog above on the original hard limit. Hitting
+                    // the drag threshold must never clear the ring or trigger extra IDRs.
+                    let defer_drag = !sw_enc_active
+                        && !all_paused
+                        && should_defer_drag_encode(
+                            st.last_drag_at,
+                            Instant::now(),
+                            st.subscribers.len(),
+                            ring_backlog,
+                        );
+                    let defer_encode = !force_kf && (ring_backlog >= backlog_cap || defer_drag);
                     Some((
                         agg_moving_fps.clamp(15, 144),
                         agg_eff_fps.clamp(1, 144),
@@ -6476,7 +6528,7 @@ impl SharedStreamHub {
                         all_yuv444,
                         force_kf,
                         dispatched_kf_epoch,
-                        eff_backlog,
+                        defer_encode,
                         all_paused,
                     ))
                     }
@@ -6528,7 +6580,7 @@ impl SharedStreamHub {
                     want_yuv444,
                     force_kf,
                     dispatched_kf_epoch,
-                    ring_backlog,
+                    defer_encode,
                     all_paused,
                 ) = step_cfg;
                 if all_paused && !force_kf && pending_async_polls == 0 {
@@ -6542,7 +6594,7 @@ impl SharedStreamHub {
                     next_tick = tokio::time::Instant::now();
                     continue;
                 }
-                if ring_backlog >= backlog_cap && !force_kf {
+                if defer_encode {
                     tokio::time::sleep(Duration::from_millis(2)).await;
                     next_tick = tokio::time::Instant::now();
                     continue;
@@ -10307,15 +10359,12 @@ async fn serve_krp_ws_stream(
             while let Ok(bin) = urx.try_recv() {
                 if authenticated {
                     if bin.first() == Some(&OP_VIDEO_ACK) {
-                        if let Ok(mut ack) = VideoFrameAck::decode(&bin) {
-                            if !allow_reliable_udp_demote {
-                                ack.flags &= !(kuku_proto::VIDEO_ACK_FLAG_DEMOTE_UDP
-                                    | kuku_proto::VIDEO_ACK_FLAG_UDP_LOSS_HINT);
-                            }
+                        if let Ok(ack) = VideoFrameAck::decode(&bin) {
                             process_inbound_video_ack(
                                 ack,
                                 false,
                                 mask_outbound,
+                                allow_reliable_udp_demote,
                                 !mask_outbound
                                     && active_media_lane_count
                                         .load(std::sync::atomic::Ordering::Relaxed)
@@ -10437,6 +10486,7 @@ async fn serve_krp_ws_stream(
                         if let Some(tid) = resolved_tid {
                             dispatch_resolved_input_with_ack(
                                 &backend,
+                                &stream_hub,
                                 &session_id,
                                 &tid,
                                 pkt,
@@ -10657,15 +10707,12 @@ async fn serve_krp_ws_stream(
                 InboundDecrypted::Binary(bin) => {
                     if authenticated {
                         if bin.first() == Some(&OP_VIDEO_ACK) {
-                            if let Ok(mut ack) = VideoFrameAck::decode(bin) {
-                                if !allow_reliable_udp_demote {
-                                    ack.flags &= !(kuku_proto::VIDEO_ACK_FLAG_DEMOTE_UDP
-                                        | kuku_proto::VIDEO_ACK_FLAG_UDP_LOSS_HINT);
-                                }
+                            if let Ok(ack) = VideoFrameAck::decode(bin) {
                                 process_inbound_video_ack(
                                     ack,
                                     true,
                                     mask_outbound,
+                                    allow_reliable_udp_demote,
                                     !mask_outbound
                                         && active_media_lane_count
                                             .load(std::sync::atomic::Ordering::Relaxed)
@@ -10956,6 +11003,7 @@ async fn serve_krp_ws_stream(
                             if let Some(tid) = resolved_tid {
                                 dispatch_resolved_input_with_ack(
                                     &backend,
+                                    &stream_hub,
                                     &session_id,
                                     &tid,
                                     pkt,
@@ -13598,6 +13646,7 @@ async fn serve_krp_ws_stream(
                                     ack,
                                     false,
                                     mask_outbound,
+                                    allow_reliable_udp_demote,
                                     !mask_outbound
                                         && active_media_lane_count
                                             .load(std::sync::atomic::Ordering::Relaxed)
@@ -13719,6 +13768,7 @@ async fn serve_krp_ws_stream(
                             if let Some(tid) = resolved_tid {
                                 dispatch_resolved_input_with_ack(
                                     &backend,
+                                    &stream_hub,
                                     &session_id,
                                     &tid,
                                     pkt,
@@ -27008,6 +27058,36 @@ mod tests {
     }
 
     #[test]
+    fn drag_backpressure_only_follows_held_absolute_primary_input() {
+        let pointer = |relative, buttons| KrpInputPacket::PointerMouse {
+            relative,
+            buttons,
+            x_or_dx: 1200,
+            y_or_dy: 2200,
+        };
+        assert!(!is_primary_pointer_drag(&pointer(false, 1), 0)); // press
+        assert!(is_primary_pointer_drag(&pointer(false, 1), 1));
+        assert!(!is_primary_pointer_drag(&pointer(false, 0), 1)); // release
+        assert!(!is_primary_pointer_drag(&pointer(true, 1), 1));
+        assert!(!is_primary_pointer_drag(&pointer(false, 2), 2));
+        assert!(!is_primary_pointer_drag(&KrpInputPacket::ReleaseAll, 1));
+    }
+
+    #[test]
+    fn drag_backpressure_drains_existing_frames_then_resumes_at_one() {
+        let t = Instant::now();
+        let drag = Some(t);
+        for depth in (2..=12).rev() {
+            assert!(should_defer_drag_encode(drag, t, 1, depth));
+        }
+        assert!(!should_defer_drag_encode(drag, t, 1, 1));
+        assert!(!should_defer_drag_encode(drag, t, 2, 8));
+        assert!(!should_defer_drag_encode(None, t, 1, 8));
+        assert!(should_defer_drag_encode(drag, t + Duration::from_millis(50), 1, 2));
+        assert!(!should_defer_drag_encode(drag, t + Duration::from_millis(150), 1, 2));
+    }
+
+    #[test]
     fn shared_stream_hub_continuous_motion_never_stalls_after_12_p_frames() {
         let backend: Arc<dyn RemoteHostBackend> = Arc::new(PinAuthUdpHost);
         let hub = SharedStreamHub::for_backend(&backend);
@@ -27581,6 +27661,7 @@ mod tests {
             ack,
             true,
             false,
+            true,
             true,
             now,
             now - Duration::from_secs(1),
@@ -35076,6 +35157,7 @@ mod tests {
             },
             true,
             true,
+            true,
             false,
             t0 + Duration::from_millis(25),
             t0,
@@ -39738,6 +39820,73 @@ mod tests {
     }
 
     #[test]
+    fn udp_only_video_feedback_never_arms_a_tcp_fallback() {
+        use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+
+        let t0 = Instant::now();
+        let first = AtomicU32::new(1);
+        let any_video = AtomicBool::new(false);
+        let any_udp = AtomicBool::new(false);
+        let last_ack = AtomicU64::new(0);
+        let strikes = AtomicU8::new(0);
+        let mut dedup = LossPliDedupState::default();
+        let mut window = (t0, 0u8);
+        let mut health = RelayUdpQosHealth::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut qos = VideoQosController::new_for_link(false);
+        let mut slots = HashMap::new();
+        let backend: Arc<dyn RemoteHostBackend> = Arc::new(ZeroAuthHost);
+        let hub = SharedStreamHub::for_backend(&backend);
+        let mut next = tokio::time::Instant::now();
+        let loss_pli = kuku_proto::VIDEO_ACK_FLAG_REQUEST_KEYFRAME
+            | kuku_proto::VIDEO_ACK_FLAG_UDP_LOSS_HINT;
+        // Sustained jitter, repeated loss PLIs, then an explicit demotion on the reliable leg.
+        for i in 1..=16u32 {
+            let flags = match i {
+                1..=12 => 0,
+                13..=15 => loss_pli,
+                _ => loss_pli | kuku_proto::VIDEO_ACK_FLAG_DEMOTE_UDP,
+            };
+            process_inbound_video_ack(
+                VideoFrameAck {
+                    acked_seq: i,
+                    flags,
+                    jitter_ms: 100,
+                    ..Default::default()
+                },
+                i == 16,
+                false,
+                false,
+                false,
+                t0 + Duration::from_millis(u64::from(i) * 400),
+                t0,
+                &first,
+                &any_video,
+                &any_udp,
+                &last_ack,
+                &mut dedup,
+                &mut window,
+                &mut health,
+                &strikes,
+                &tx,
+                &mut qos,
+                &mut slots,
+                &backend,
+                None,
+                &hub,
+                &mut next,
+            );
+        }
+        assert!(any_udp.load(Ordering::Relaxed));
+        assert!(qos.peer_supports_ack);
+        assert!(!qos.tcp_demoted);
+        assert_eq!(first.load(Ordering::Relaxed), 1);
+        assert_eq!(strikes.load(Ordering::Relaxed), 0);
+        assert_eq!(window.1, 0);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn pre_frame0_udp_loss_hint_pli_never_demotes_before_first_udp_frame_sent() {
         let t0 = Instant::now();
         let first_udp_sent_seq = std::sync::atomic::AtomicU32::new(0);
@@ -39770,6 +39919,7 @@ mod tests {
                 ack,
                 i % 2 == 0,
                 false,
+                true,
                 true,
                 t0 + Duration::from_millis((i + 1) * 400),
                 t0,
@@ -39816,6 +39966,7 @@ mod tests {
                 ack,
                 false,
                 false,
+                true,
                 true,
                 t0 + Duration::from_millis(3_000 + i * 500),
                 t0,
@@ -40296,6 +40447,7 @@ mod tests {
                 ack,
                 true,
                 false,
+                true,
                 true,
                 t0 + Duration::from_millis(offset_ms),
                 t0,
